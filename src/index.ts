@@ -265,14 +265,12 @@ async function autoWireTriggerPathFromDatabaseUrl(
     // `pg` is an optional peer dep — must not appear as a static
     // import in the agent's compiled bundle, or Next/Turbopack would
     // try to resolve it at build time and fail when the customer
-    // doesn't use Postgres. The Function() wrapper hides the import
-    // from static analysis; Node resolves it at runtime via the
-    // customer's own module graph.
-    const dynImport = new Function(
-      "s",
-      "return import(s)",
-    ) as (s: string) => Promise<unknown>;
-    pg = (await dynImport("pg")) as unknown as typeof pg;
+    // doesn't use Postgres. A variable specifier with the bundlers'
+    // ignore comments leaves it to Node at runtime, via the customer's
+    // own module graph. Never `new Function`: Next refuses any dynamic
+    // code evaluation in an Edge middleware's bundle (the build fails).
+    const specifier = "pg";
+    pg = (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ specifier)) as unknown as typeof pg;
   } catch {
     logger.warn(
       "a Postgres URL is configured but the `pg` package is not installed, so " +

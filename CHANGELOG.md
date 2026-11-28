@@ -3,6 +3,11 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.21] — 2026-11-28
+
+### Fixed
+- **`next build` no longer fails for an app with a middleware on the Edge runtime.** The middleware ezlogs-nextjs wraps imports the agent, and the agent hid its optional `pg` import behind `new Function`, which Next refuses in an Edge bundle ("Dynamic Code Evaluation not allowed in Edge Runtime"). The import is now a plain `import()` the bundlers are told to leave alone; nothing changes at runtime. Page views are recorded from a middleware (or `proxy.ts`) on the Node.js runtime, where `ezlogs.init` runs.
+
 ## [0.4.20] — 2026-11-27
 
 ### Added
