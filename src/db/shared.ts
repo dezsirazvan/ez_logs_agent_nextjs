@@ -133,6 +133,11 @@ export interface DbAttributeChange {
 }
 
 export interface DbEmitInput {
+  /**
+   * Rows one statement wrote, when it wrote many without naming them (Prisma `updateMany` /
+   * `deleteMany`): EZLogs reads it as one bulk step ("Marked 3 tasks as archived").
+   */
+  rowCount?: number;
   modelClass: string;
   operation: DbOperation;
   resourceId: string | number | bigint | null | undefined;
@@ -241,6 +246,7 @@ export function emitDbEvent(input: DbEmitInput): void {
       source_data: {
         model_class: input.modelClass,
         operation: input.operation,
+        ...(typeof input.rowCount === "number" ? { row_count: input.rowCount } : {}),
       },
       outcome: "success",
       correlation_id: currentCorrelation(),

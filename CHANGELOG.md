@@ -3,6 +3,11 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.23] — 2026-11-28
+
+### Fixed
+- **Prisma `updateMany`, `deleteMany` and `createMany` say how many rows they wrote** (`row_count`, an optional field the Rails gem already sends for `update_all`). EZLogs reads them as one bulk step, "Marked 12 orders as cancelled" or "Deleted 50 notifications", instead of "Updated order" as if it were one row. Trigger capture (Postgres) already sends each row and is unchanged.
+
 ## [0.4.22] — 2026-11-28
 
 ### Added

@@ -280,6 +280,7 @@ function recordPrismaOperation(
       table,
       operation: dbOperation,
       resourceId: null,
+      rowCount: (result as { count: number }).count,
       // For batch updates we still capture the `args.data` shape so
       // downstream sees what columns were touched even if we can't
       // identify a specific row.
