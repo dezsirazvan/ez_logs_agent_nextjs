@@ -1,7 +1,7 @@
 {
   "name": "ezlogs-nextjs",
-  "version": "0.4.21",
-  "description": "EZLogs agent for Next.js — capture HTTP, database, and background-job events as plain-English Action cards.",
+  "version": "0.4.22",
+  "description": "EZLogs agent for Next.js \u2014 capture HTTP, database, and background-job events as plain-English Action cards.",
   "keywords": [
     "activity-log",
     "audit-log",
@@ -110,10 +110,20 @@
       "import": "./dist/triggers/index.js",
       "require": "./dist/triggers/index.cjs"
     },
-    "./sql/postgres/install.sql": "./sql/postgres/00_install.sql"
+    "./sql/postgres/install.sql": "./sql/postgres/00_install.sql",
+    "./page-views": {
+      "types": "./dist/page-views/server.d.ts",
+      "import": "./dist/page-views/server.js",
+      "require": "./dist/page-views/server.cjs"
+    },
+    "./page-views/client": {
+      "types": "./dist/page-views/client.d.ts",
+      "import": "./dist/page-views/client.js",
+      "require": "./dist/page-views/client.cjs"
+    }
   },
   "scripts": {
-    "build": "tsup",
+    "build": "rm -rf dist && tsup",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:parity": "vitest run tests/parity",

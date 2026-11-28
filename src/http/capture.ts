@@ -363,6 +363,12 @@ export function withMiddlewareCapture<
               // are in play: the page's render, its writes and a crash share the id.
               if (shouldEmitPageNavigation(request)) {
                 forwardCorrelationToRoute(request.headers, response.headers, correlationId);
+                // Tells EzlogsPageViews (ezlogs-nextjs/page-views/client) this page load is recorded
+                // here, so it does not report the same first page again.
+                if (configuration().projectToken) {
+                  const timing = response.headers.get("server-timing");
+                  response.headers.set("server-timing", timing ? `${timing}, ${PAGE_LOAD_TIMING}` : PAGE_LOAD_TIMING);
+                }
               }
             }
           } catch {
@@ -621,6 +627,154 @@ async function emitPageNavigationEvent(input: {
   } catch (error) {
     logger.error(`page navigation emit failed: ${describeError(error)}`);
   }
+}
+
+/** Where EzlogsPageViews reports a page opened in the app; on the default excluded paths. */
+export const PAGE_VIEW_PATH = "/api/ezlogs/page-view";
+/** The Server-Timing name a recorded page load carries (EzlogsPageViews reads it). */
+export const PAGE_LOAD_TIMING = "ezlogs-view";
+
+export interface PageViewRouteOptions {
+  /**
+   * Supabase apps: the app's own server client factory (`createClient` from
+   * `@/lib/supabase/server`), so the person is read from their session as in
+   * any request. Apps with `actorFromRequest` need nothing.
+   */
+  supabase?: () => unknown;
+}
+
+/**
+ * The POST handler for `app/api/ezlogs/page-view/route.ts`: a page the person
+ * opened inside the app (`<Link>`, `router.push`, Back), as EzlogsPageViews
+ * reports it. The server never learns that otherwise: Next strips what tells
+ * a click from a `<Link>` prefetch before middleware runs, and may show a page
+ * without asking the server at all. The person is whoever this request's own
+ * session names (`actorFromRequest`, or Supabase through `supabase`), never
+ * anything the browser claims; with nobody signed in nothing is recorded. Only
+ * the path is read (never a query or fragment), from this site only. Answers
+ * 204 whatever happens, and never throws.
+ */
+export function pageViewRoute(options: PageViewRouteOptions = {}): (request: Request) => Promise<Response> {
+  return async (request: Request): Promise<Response> => {
+    try {
+      const path = await pageViewPath(request);
+      if (path !== null) await recordPageView(request, path, options);
+    } catch (error) {
+      logger.debug(`page view failed: ${describeError(error)}`);
+    }
+    return new Response(null, { status: 204 });
+  };
+}
+
+const PAGE_VIEW_BODY_LIMIT = 1024;
+const PAGE_VIEWS_PER_MINUTE = 60;
+// Per person per minute in this process: a person's own script cannot flood their activity log.
+const pageViewsByActor = new Map<string, { minute: number; count: number }>();
+
+async function pageViewPath(request: Request): Promise<string | null> {
+  if (request.method !== "POST") return null;
+  const url = new URL(request.url);
+  if (!sameOrigin(request, url)) return null; // another site's page, or no browser
+  if (Number(request.headers.get("content-length") ?? 0) > PAGE_VIEW_BODY_LIMIT) return null;
+  const text = await readCapped(request, PAGE_VIEW_BODY_LIMIT);
+  if (text === null) return null;
+  const raw = (JSON.parse(text) as { path?: unknown })?.path;
+  if (typeof raw !== "string" || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\") || raw.length > 512) return null;
+  const path = raw.split(/[?#]/)[0] || "/";
+  if (new URL(path, url.origin).origin !== url.origin) return null;
+  if (path.startsWith("/api/") || isExcludedPath(path, "GET")) return null;
+  return path;
+}
+
+// The browser says the request came from this site (Sec-Fetch-Site), or its Origin is this host.
+function sameOrigin(request: Request, url: URL): boolean {
+  if (request.headers.get("sec-fetch-site") === "same-origin") return true;
+  const origin = request.headers.get("origin");
+  if (!origin || origin === "null") return false;
+  const host = (request.headers.get("x-forwarded-host") ?? request.headers.get("host") ?? url.host).split(",")[0]?.trim().toLowerCase();
+  try {
+    return new URL(origin).host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
+}
+
+// The body, read only up to `limit` bytes (a larger one, chunked or not, is never buffered).
+async function readCapped(request: Request, limit: number): Promise<string | null> {
+  const reader = request.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+function underActorLimit(actorId: string): boolean {
+  const minute = Math.floor(Date.now() / 60_000);
+  const seen = pageViewsByActor.get(actorId);
+  if (!seen || seen.minute !== minute) {
+    if (pageViewsByActor.size > 10_000) pageViewsByActor.clear();
+    pageViewsByActor.set(actorId, { minute, count: 1 });
+    return true;
+  }
+  seen.count += 1;
+  return seen.count <= PAGE_VIEWS_PER_MINUTE;
+}
+
+async function recordPageView(request: Request, path: string, options: PageViewRouteOptions): Promise<void> {
+  const correlationId = resolveCorrelation(new Headers());
+  await runWithCorrelation(correlationId, () =>
+    runWithActorAndAuditScope(async () => {
+      await maybeRunActorHook(request);
+      if (!getCurrentActor() && options.supabase && configuration().actorFromSupabase) {
+        await Promise.resolve(options.supabase()); // the app's own client: the agent reads its session
+        await maybeExtractSupabaseActor();
+      }
+      const actor = getCurrentActor();
+      if (!actor || !underActorLimit(String(actor.id))) return;
+      const url = new URL(path, new URL(request.url).origin);
+      const sourceData = buildHttpSourceData({
+        method: "GET",
+        url,
+        statusCode: 200,
+        rawParams: null,
+        routeModulePath: pageControllerFromPath(url.pathname),
+        userAgent: request.headers.get("user-agent"),
+        remoteIp: extractRemoteIp(request.headers),
+        contentType: null,
+        excludedVariableKeys: configuration().excludedGraphqlVariableKeys,
+      });
+      pushEvent(
+        buildEvent({
+          source_type: "http_request",
+          source_data: sourceData,
+          outcome: "success",
+          correlation_id: correlationId,
+          resource_ids: [],
+          context: { actor },
+          duration_ms: null,
+          error_message: null,
+          timestamp: new Date(),
+        }),
+      );
+    }).finally(endCorrelationScope),
+  );
+  if (isServerless()) await flushScheduler.flushNow();
 }
 
 /**

@@ -426,6 +426,44 @@ database column names; only the Prisma adapter used without triggers
 keys by the model name (`User`). Without it, the
 record shows by its id.
 
+### Pages people open (App Router)
+
+A page opened inside the app (`<Link>`, `router.push`, Back) never reaches the server as a
+visit: Next strips what tells a click from a `<Link>` prefetch before middleware runs, and may
+show a page without asking the server at all. Two small files report it:
+
+```ts
+// app/api/ezlogs/page-view/route.ts
+import { pageViewRoute } from "ezlogs-nextjs/page-views";
+
+export const POST = pageViewRoute();
+// Supabase sign-in: pass the app's own server client, so the person is read from their session:
+// export const POST = pageViewRoute({ supabase: createClient }); // from "@/lib/supabase/server"
+```
+
+```tsx
+// app/ezlogs-page-views.tsx, rendered once inside <body> in app/layout.tsx
+"use client";
+import { useEffect } from "react";
+import { startPageViews } from "ezlogs-nextjs/page-views/client";
+
+export function EzlogsPageViews() {
+  useEffect(() => startPageViews(), []);
+  return null;
+}
+```
+
+The browser sends only the path of the page (never a query string, a fragment or anything on
+the page) to the app's own server, after the page changed; a link only prefetched sends
+nothing. The server names the person from their own session (`actorFromRequest`, or Supabase),
+never from anything the browser claims, and records nothing for someone not signed in. A page
+load the middleware already recorded is not sent again (a browser that cannot tell leaves that
+first page out rather than count it twice). At most 30 a minute per tab, and 60 a minute per
+person on the server. It records which pages a signed-in person opens: mention it in your privacy
+notice (in the EU it may need their consent unless needed for your service). Under a `basePath`,
+pass the route's full path:
+`startPageViews({ endpoint: "/app/api/ezlogs/page-view" })`.
+
 ---
 
 ## What gets captured
@@ -433,7 +471,7 @@ record shows by its id.
 | Source | What | Where it comes from |
 |---|---|---|
 | HTTP | Method, path, status, duration, sanitized params (incl. route params like `[id]`), GraphQL op, the `error` / `message` of a JSON error response; tRPC: the procedure (`trpc` param), its input without the superjson / batch envelope, and the zod field error or message of a failed call, named after the procedure (`post.delete: Not allowed`); a batch where some calls failed (HTTP 207), or a failed call in an `httpBatchStreamLink` stream (create-t3-app's default, HTTP 200), is a failure. A streamed response (tRPC's `httpBatchStreamLink`, AI SDK, SSE) is recorded when its body ends, with the DB writes made while it streamed | App Router + Pages Router (auto-wrapped, incl. Auth.js `export const { GET, POST } = handlers`) |
-| Page views | Page loads (the browser loading a page's HTML). `<Link>` prefetches and client-side navigations are not page views: Next strips their markers before middleware runs, so the two can't be told apart there | `middleware.ts` / Next 16 `proxy.ts` (auto-wrapped), on the Node.js runtime |
+| Page views | Page loads (the browser loading a page's HTML), and pages opened inside the app (`<Link>`, `router.push`, Back) for someone signed in. `<Link>` prefetches never count | Page loads: `middleware.ts` / Next 16 `proxy.ts` (auto-wrapped), on the Node.js runtime. Pages opened inside the app: `ezlogs-nextjs/page-views` (below) |
 | Server Actions | Action name, args, caller IP (EZLogs drops it on arrival and never stores it), outcome, and where a `redirect()` sent the user (`redirect_to`: same-origin path only, no query, token-like segments masked; external redirects are not recorded). A returned failure is a failure with its message: `{ success: false, error }`, `{ error: "…" }` (no truthy `success` / `ok`, no `data`), and a pure form state `{ errors: { field: [...] } \| [...], message? }` (Next.js `useActionState`), next-safe-action, zsa, Conform, zod `safeParse`. Stay successes: `{ message: "Saved" }`, a database row (`id` / `created_at` / `updatedAt` key) with an `error` column, a partial success like `{ imported: 97, errors: [...] }`. `redirect()` / `notFound()` are not failures | File-level + inline `"use server"` (auto-wrapped) |
 | Database | `model_class`, `operation`, full from→to diffs incl. json leaves (trigger path), record name | Postgres triggers, Prisma, Drizzle, supabase-js |
 | Background jobs | `job_class`, `job_id`, `queue`, `retry_count`, sanitized `arguments`, plus the DB writes the job made | BullMQ, Inngest, Trigger.dev, pgmq, Upstash Workflow |

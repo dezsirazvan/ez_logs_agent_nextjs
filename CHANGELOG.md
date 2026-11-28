@@ -3,6 +3,11 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.22] — 2026-11-28
+
+### Added
+- **Pages opened inside the app are recorded** (`ezlogs-nextjs/page-views`, App Router). A page opened with `<Link>`, `router.push` or Back never reached the server as a visit: Next strips what tells a click from a `<Link>` prefetch before middleware runs (measured on Next 15.5 and 16), and shows a static or cached page without asking the server at all. Now a small client component the app renders (`startPageViews()`) sends the path of each page the person opens to the app's own route (`pageViewRoute()` at `/api/ezlogs/page-view`), which names the person from their own session (`actorFromRequest`, or Supabase through `pageViewRoute({ supabase: createClient })`) and records "Viewed …". Only the path, never a query string or anything on the page; nothing for someone not signed in; a link only prefetched sends nothing; a page load the middleware already recorded is not sent twice (`Server-Timing: ezlogs-view`). Works without a middleware too. See the README, "Pages people open".
+
 ## [0.4.21] — 2026-11-28
 
 ### Fixed

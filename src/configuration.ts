@@ -259,6 +259,8 @@ export const DEFAULT_EXCLUDED_PATHS: readonly ExcludedPathPattern[] = Object.fre
   // Next.js / Vercel infrastructure noise
   "/_next/*",
   "/_vercel/*",
+  // ezlogs-nextjs/page-views: its own route records the page view; the request itself is plumbing.
+  "/api/ezlogs/*",
   "/__nextjs_*",
   // NextAuth.js / Auth.js — skip session-refresh polls and CSRF/provider
   // metadata GETs (high-frequency, no business meaning), but CAPTURE
