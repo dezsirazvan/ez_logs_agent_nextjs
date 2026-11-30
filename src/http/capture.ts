@@ -1360,12 +1360,18 @@ function defaultErrorMessage(result: unknown): string {
 
 const MAX_ERROR_MESSAGE_LENGTH = 200;
 
-/** `error` itself, or the specific reason beside it when `error` is a placeholder. */
+/**
+ * The reason a person can act on: a field's own message beside `error` when the result has one
+ * (`{ error: "Fix the fields marked below", fieldErrors: { vat_number: "Add a VAT number to the
+ * company profile first." } }` reads "vat_number: Add a VAT number to the company profile first."),
+ * as for `{ errors, message }` (rule 9). A one-word field message ("Invalid", "Required") says less
+ * than `error`, which is kept then, as it is when there is no field message.
+ */
 function specificOrOwn(result: Record<string, unknown>, error: string): string {
-  const specific = isGenericErrorText(error)
-    ? specificErrorMessage(result, configuration().excludedGraphqlVariableKeys)
-    : null;
-  return capErrorText(specific ?? error);
+  const specific = specificErrorMessage(result, configuration().excludedGraphqlVariableKeys);
+  const text = specific?.replace(/^[\w.]+: /, "") ?? "";
+  const useful = specific && (isGenericErrorText(error) || text.trim().split(/\s+/).length > 1);
+  return capErrorText(useful ? specific : error);
 }
 
 function truncate(value: string): string {

@@ -3,6 +3,11 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.26] — 2026-11-30
+
+### Fixed
+- **A refused Server Action says which field was wrong.** An app that answers `{ success: false, error, fieldErrors }` with a summary as `error` ("Fix the fields marked below and try again") and the real reason in `fieldErrors` read only the summary. The field's own reason now wins whenever the result has one ("vat_number: Add a VAT number to the company profile first."), as it already did for `{ errors, message }`. A one-word field message ("Invalid", "Required") keeps `error`, which says more. A field that looks sensitive (password, token, …) is still skipped, and with no field reason `error` is kept.
+
 ## [0.4.25] — 2026-11-30
 
 ### Added
