@@ -25,7 +25,7 @@ function installedFromProject() {
 }
 
 (async () => {
-  const { runInstall, parseArgs, loadEnvFiles } = require("../dist/triggers/index.cjs");
+  const { runInstall, parseArgs, loadEnvFiles, sendRecordNames } = require("../dist/triggers/index.cjs");
   const { version } = require("../package.json");
 
   // DATABASE_URL usually lives in .env / .env.local: load them the way
@@ -131,7 +131,15 @@ function installedFromProject() {
       out: (l) => console.log(l),
       exec: (sql) => client.query(sql),
       query: (sql) => client.query(sql),
+      // The names of rows that existed before the install, sent once with the app's project token
+      // (none read without it).
+      sendNames: process.env.EZLOGS_PROJECT_TOKEN
+        ? (names) => sendRecordNames(names, { serverUrl: process.env.EZLOGS_SERVER_URL || "https://app.ezlogs.io", token: process.env.EZLOGS_PROJECT_TOKEN })
+        : undefined,
     });
+    if (exitCode === 0 && args.names && !process.env.EZLOGS_PROJECT_TOKEN) {
+      console.log("[ezlogs] Set EZLOGS_PROJECT_TOKEN and run this again to send the names of existing records (so they read by name, not by id).");
+    }
   } finally {
     try {
       await client.end();

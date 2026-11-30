@@ -16,6 +16,7 @@
 // install it transitively). Customers with a different driver can
 // pipe the printed SQL into their own tool.
 
+import { collectRecordNames, type RecordName } from "./record-names.js";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +35,8 @@ interface ParsedArgs {
    * schema, minus the skip rules in `skipReason`.
    */
   autoTables: boolean;
+  /** Send the names of rows that existed before the install (default; `--no-names` turns it off). */
+  names: boolean;
   print: boolean;
   help: boolean;
 }
@@ -47,6 +50,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
     connection: process.env.DATABASE_URL ?? process.env.POSTGRES_URL ?? null,
     tables: [],
     autoTables: true,
+    names: true,
     print: false,
     help: false,
   };
@@ -55,6 +59,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       out.help = true;
     } else if (arg === "--print") {
       out.print = true;
+    } else if (arg === "--no-names") {
+      out.names = false;
     } else if (arg.startsWith("--connection=")) {
       out.connection = arg.slice("--connection=".length);
     } else if (arg.startsWith("--tables=")) {
@@ -96,6 +102,12 @@ Options:
                        is listed with the reason).
   --tables=none        Install infrastructure only; track no tables.
                        Use this when you want full manual control.
+  --no-names           Do not send the names of rows that existed before the
+                       install. By default, the names of up to 10,000 rows of
+                       the tables other tables point at (never people's or
+                       accounts' tables) are sent once to your EZLogs server, so
+                       a row nobody changes since reads by its name, not its id.
+                       Needs EZLOGS_PROJECT_TOKEN.
   --print              Print the SQL that would be applied; do not run it.
                        Useful for review or piping into another tool.
   --help               Show this message.
@@ -264,6 +276,8 @@ interface RunOptions {
   query?: (sql: string) => Promise<{ rows: DiscoveredRow[] }>;
   /** Output sink. Defaults to console.log. Tests inject. */
   out?: (line: string) => void;
+  /** Sends the existing rows' names (record-names.ts). The CLI wires it with the project token. */
+  sendNames?: (names: RecordName[]) => Promise<{ stored: number } | { error: string }>;
 }
 
 /**
@@ -419,11 +433,34 @@ export async function runInstall(
           "\n  Track any of them with `SELECT ezlogs_track('table_name')`.",
       );
     }
+    if (args.names && options.query && options.sendNames) await sendExistingNames(options.query, tablesToTrack, options.sendNames, out);
     return 0;
   } catch (error) {
     logger.error(
       `install-triggers failed: ${error instanceof Error ? error.message : String(error)}`,
     );
     return 1;
+  }
+}
+
+// Once per install: the names of rows that existed before it (record-names.ts). Never fails the
+// install: the triggers are in place whatever happens here.
+async function sendExistingNames(
+  query: NonNullable<RunOptions["query"]>,
+  tracked: ReadonlyArray<string>,
+  send: NonNullable<RunOptions["sendNames"]>,
+  out: (line: string) => void,
+): Promise<void> {
+  try {
+    const names = await collectRecordNames(query as unknown as Parameters<typeof collectRecordNames>[0], tracked);
+    if (names.length === 0) return;
+    const result = await send(names);
+    if ("error" in result) {
+      out(`[ezlogs] Could not send the names of existing records (${result.error}). They read by their id until they change; re-run to try again.`);
+    } else {
+      out(`[ezlogs] Sent the names of ${names.length} existing record(s), so they read by name, not by id.`);
+    }
+  } catch (error) {
+    out(`[ezlogs] Could not read the names of existing records: ${error instanceof Error ? error.message : String(error)}.`);
   }
 }

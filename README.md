@@ -249,6 +249,12 @@ Supabase, Drizzle on node-postgres and raw `pg` need nothing else: the
 agent tags their writes itself, and the triggers record every write
 (supabase-js `.from()`, `.rpc()`, bulk) linked to its request.
 
+With `EZLOGS_PROJECT_TOKEN` set, the install also sends once the names of
+rows that already exist (up to 10,000), so a service or a plan nobody
+changes since reads by its name, not its id. Only the tables other tables
+point at are read, never a table of people or accounts, nor one with an
+email, phone or person's name column. `--no-names` turns this off.
+
 <details>
 <summary>Trigger details: bun, monorepos, which tables are skipped</summary>
 

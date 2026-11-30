@@ -360,7 +360,26 @@ export function uniqueKey(taken: Record<string, unknown>, key: string): string {
  */
 export function sanitizeArgs(args: unknown[], userPatterns: readonly string[] = []): unknown {
   // Phones and IPs passed by position (an SMS job's "+40 721 000 333"): no name says what they are.
-  return maskPersonalTextDeep(sanitizeArrayValue(maskSecretCallArgs(args), 0, userPatterns));
+  return maskGeneratedTokens(maskPersonalTextDeep(sanitizeArrayValue(maskSecretCallArgs(args), 0, userPatterns)));
+}
+
+// A generated token handed to a job by position (a pub/sub or stream token, a reset or invite
+// token): 16+ characters of a token alphabet with a lowercase letter, an uppercase letter and a
+// digit. No name says what it is, so its shape does. GlobalIDs, times, event names, UUIDs and
+// numbers never match. Same rule as the Rails gem's Sanitizer::GENERATED_TOKEN and the server.
+const GENERATED_TOKEN = /^(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=\D*\d)[A-Za-z0-9_-]{16,}$/;
+
+// A key naming an id ("id", "user_id", "userId", "order_ids"): its value is a record's id (a Clerk
+// "user_2NNE…" or Stripe "cus_…" id says which record a job ran on), never masked.
+const ID_KEY = /(?:^|_)ids?$|[a-z0-9]Ids?$/;
+
+export function maskGeneratedTokens(value: unknown, key: string | null = null): unknown {
+  if (typeof value === "string") return GENERATED_TOKEN.test(value) && !(key !== null && ID_KEY.test(key)) ? "[FILTERED]" : value;
+  if (Array.isArray(value)) return value.map((v) => maskGeneratedTokens(v, key));
+  if (value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskGeneratedTokens(v, k)]));
+  }
+  return value;
 }
 
 function sanitizeValue(

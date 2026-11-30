@@ -29,6 +29,8 @@
 export { runInstall, parseArgs, detectEngine, buildTrackingSql } from "./install.js";
 export type { Detected } from "./install.js";
 export { loadEnvFiles } from "./env-files.js";
+export { collectRecordNames, sendRecordNames, peopleTable, NAMED_TABLES_SQL } from "./record-names.js";
+export type { RecordName } from "./record-names.js";
 
 export {
   applyDatabaseContext,

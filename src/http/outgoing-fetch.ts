@@ -18,7 +18,7 @@
 //   - The patch is idempotent: applying it twice is a no-op.
 //   - It's reversible via `unpatchGlobalFetch()` (used in tests).
 
-import { current as currentCorrelation } from "../correlation.js";
+import { current as currentCorrelation, currentJobRun } from "../correlation.js";
 import { configuration } from "../configuration.js";
 import { logger } from "../logger.js";
 import { channelsRecordCalls, correlationForCall, now, recordCall, signOutWatch } from "./outbound-capture.js";
@@ -223,15 +223,16 @@ function startMeasure(
     const id = correlationForCall(new URL(url).origin);
     if (!id) return null;
     const started = now();
+    const run = currentJobRun();
     const method = methodOf(input, init);
     return (call) =>
       call.then(
         (response) => {
-          recordCall(id, started, url, method, response.status, null);
+          recordCall(id, started, url, method, response.status, null, run);
           return response;
         },
         (error: unknown) => {
-          recordCall(id, started, url, method, 0, (error as { name?: string } | null)?.name ?? "Error");
+          recordCall(id, started, url, method, 0, (error as { name?: string } | null)?.name ?? "Error", run);
           throw error;
         },
       );

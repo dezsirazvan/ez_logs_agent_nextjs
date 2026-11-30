@@ -73,6 +73,11 @@ interface CorrelationScope {
   drizzleTx?: unknown;
   /** Supabase Auth confirmed a sign-out during this request (http/outbound-capture.ts signOutWatch). */
   signedOut?: boolean;
+  /**
+   * A job run's own random id (16 hex): sent on its job event and on every outside call made in it,
+   * so the server says a call under the run that made it (the same execution, never time).
+   */
+  jobRun?: string;
 }
 const storage = createScopedStorage<CorrelationScope>(
   Symbol.for("ezlogs-nextjs:correlation-storage"),
@@ -311,8 +316,21 @@ export function endCorrelationScope(): void {
 export function runWithCorrelation<R>(
   correlationId: string,
   callback: () => R,
+  options: { jobRun?: boolean } = {},
 ): R {
-  return storage.run({ id: correlationId, expiresAt: Infinity }, () => runWithActorScope(callback));
+  const scope: CorrelationScope = { id: correlationId, expiresAt: Infinity };
+  if (options.jobRun) scope.jobRun = randomHexBytes(8);
+  return storage.run(scope, () => runWithActorScope(callback));
+}
+
+/** The id of the job run this code executes in, else null (a request, no scope, or a run whose scope ended). */
+export function currentJobRun(): string | null {
+  try {
+    const scope = storage.read();
+    return scope && Date.now() <= scope.expiresAt ? (scope.jobRun ?? null) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Test-only. Overrides `REQUEST_GRACE_MS` (pass nothing to restore). */

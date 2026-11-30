@@ -22,6 +22,7 @@ import { build as buildEvent } from "../event-builder.js";
 import { pushEvent } from "../pipeline/buffer.js";
 import {
   current as currentCorrelation,
+  currentJobRun,
   endCorrelationScope,
   generate as generateCorrelation,
   runExcluded,
@@ -74,6 +75,8 @@ export interface JobSourceData {
    * executed none (the call that ends a run) or the runner has no steps.
    */
   step?: string | null;
+  /** This run's own id (correlation.ts currentJobRun): its outside calls carry it too. */
+  run_id?: string | null;
   /** Sanitized job payload (Rails gem `arguments`). */
   arguments?: unknown;
 }
@@ -84,6 +87,8 @@ export interface JobEmitInput {
   queue?: string | null;
   step?: string | null;
   retryCount?: number | null;
+  /** The run's own id; omitted, the current job scope's (currentJobRun); null sends none. */
+  runId?: string | null;
   /** Correlation id for the event. If null, the current scope's id is used. */
   correlationId?: string | null;
   outcome: "success" | "failure";
@@ -110,6 +115,7 @@ export function emitJobEvent(input: JobEmitInput): void {
       queue: input.queue ?? null,
       retry_count: input.retryCount ?? null,
       step: input.step ?? null,
+      run_id: input.runId === undefined ? currentJobRun() : input.runId,
       arguments: jobArguments(input.payload),
     });
 
@@ -258,7 +264,7 @@ export async function runJobWithCapture<T>(
   // like a request's: work the job started keeps its id for the grace
   // window, then runs unlinked.
   const scoped = () => body().finally(endCorrelationScope);
-  return runWithCorrelation(correlationId, () => runWithActorScope(scoped, meta.actor ?? null));
+  return runWithCorrelation(correlationId, () => runWithActorScope(scoped, meta.actor ?? null), { jobRun: true });
 }
 
 // Clock skew allowance between the app and the database when matching

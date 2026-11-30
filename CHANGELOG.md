@@ -3,6 +3,21 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.25] — 2026-11-30
+
+### Added
+- **An outside call says which job run made it.** Each job run gets a random id (`run_id`, 16 hex characters, no meaning): BullMQ, Trigger.dev, Supabase Queues, each Upstash Workflow step delivery, each Inngest execution. The id is sent on that run's job event and on every outside call made inside it, so EZLogs shows each call under the job step that made it: "ran 'Subscription order' · submit to provider: sent data to tele2.se". The link comes from the run's own async scope, not from timing, so two runs at the same moment stay apart. A call made by a request carries none. On Inngest v3 the id is set only around a function body wrapped in `runInsideInngestCorrelation`.
+- **Rows that existed before the install read by their name.** `install-triggers` now sends, once, the names of rows that already exist, to `POST /api/record_names` with `EZLOGS_PROJECT_TOKEN`. That covers up to 1,000 rows per table and 10,000 in all, taken from the tables other tables point at by a foreign key. A row nobody changes after the install ("Created service integration #7652…") then reads by its name. Only tables the install tracks are read, so `--tables=none` sends nothing. The rules are the Supabase install's: never a table of people or accounts, never one with an email, phone or person's name column, never a table with exactly one row per person or sign-in account (a unique foreign key to `users` or `auth.users`, as an `instructors` table has), never a list of phones or addresses, never a table of secrets or sessions. The name column is `name`, `title`, `number`, `label` or `<record>number`. Reads stop after 5 s per statement and the send after 30 s; without `EZLOGS_PROJECT_TOKEN` nothing is read. The server again drops lists of phones and addresses, bare ids and secrets. A name counts only for actions after it was sent, so history never changes. If the names cannot be sent, the install still succeeds. `--no-names` turns this off.
+- **A call to a private host says what it is, never its name.** A call to `localhost:4318`, `10.0.3.7`, `billing` or `jsmith.local` read "a service". The host is still never sent; the call now carries `host_kind: "internal"` and the port, and reads "an internal service". A public IP address is sent as `host_kind: "address"`, with no port. The rule is the same as in the Rails gem 0.2.30. Optional fields; nothing to configure.
+
+## [0.4.24] — 2026-11-29
+
+### Security
+- **A generated token handed to a job by position is masked** (BullMQ, QStash, Inngest payloads): a string of 16+ characters of `A-Za-z0-9_-` with a lowercase letter, an uppercase letter and a digit becomes `[FILTERED]` at any depth, except under an id key (`id`, `*_id`, `*Id`, `*_ids`: a Clerk `user_…` id stays), as in the Rails gem 0.2.29 and at the server's ingest. GlobalIDs, times, event names, UUIDs, hex ids and numbers never match.
+
+### Fixed
+- **The app's own telemetry exports are no longer steps.** An OpenTelemetry exporter (`@vercel/otel`, the OTLP exporters: `POST /v1/traces`, `/v1/metrics`, `/v1/logs`), Sentry (`/api/<project>/envelope/`, `/store/`) and a Datadog trace agent (`/v0.N/traces`) send from inside requests. They were recorded as outside calls, and with no collector running (the `@vercel/otel` default is `localhost:4318`) every page read "the call to a service failed: no answer". They are left out by their path when sent (POST or PUT; a GET of a vendor's `/v1/logs` stays a step); the app's own calls are unchanged.
+
 ## [0.4.23] — 2026-11-28
 
 ### Fixed

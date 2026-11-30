@@ -16,7 +16,7 @@
 // Supabase actor lookup and pre-reads run inside runInternal), the app's own data stores reached
 // over HTTP (its Supabase project, its Upstash Redis), and excludedHosts.
 
-import { current as currentCorrelation, currentScope, excludedCorrelation } from "../correlation.js";
+import { current as currentCorrelation, currentJobRun, currentScope, excludedCorrelation } from "../correlation.js";
 import { configuration } from "../configuration.js";
 import { createScopedStorage } from "../edge-fallback.js";
 import { build, type Event } from "../event-builder.js";
@@ -65,6 +65,8 @@ export class PendingCall {
     readonly method: string,
     readonly status: number,
     readonly errorName: string | null,
+    /** The job run the call was made in (read when it started), else null. */
+    readonly runId: string | null = null,
   ) {}
 
   toEvent(): Event | null {
@@ -126,13 +128,29 @@ export function now(): number {
 // the buffer. Bounded: past 2000 action ids the counts start over.
 const perAction = new Map<string, number>();
 
-export function recordCall(correlationId: string, startedAt: number, url: string, method: string, status: number, errorName: string | null): void {
+// The app's own telemetry is not its work: an OpenTelemetry exporter (OTLP/HTTP posts to
+// `…/v1/traces`, `/v1/metrics`, `/v1/logs`; @vercel/otel, Sentry and Datadog's OTel setups use it),
+// Sentry's envelopes (`/api/<project>/envelope/`) and Datadog's trace agent (`/v0.4/traces`). Their
+// batch timers fire inside whatever request was running, so they would read as steps of it, and as
+// its failure when no collector answers (a laptop with no local collector). By protocol path,
+// any host, sent only (each of these protocols posts or puts; a GET of a vendor's `/v1/logs` stays a
+// step): never recorded (identical to ez_logs_agent's telemetry_export?).
+const TELEMETRY_EXPORT_PATH = /(?:^|\/)v1\/(?:traces|metrics|logs)\/?$|^\/api\/\d+\/(?:envelope|store)\/?$|^\/v0\.\d+\/traces\/?$/;
+
+export function isTelemetryExport(method: string, url: string): boolean {
+  if (!["POST", "PUT"].includes(method.toUpperCase())) return false;
+  const parsed = parse(url);
+  return parsed !== null && TELEMETRY_EXPORT_PATH.test(parsed.pathname);
+}
+
+export function recordCall(correlationId: string, startedAt: number, url: string, method: string, status: number, errorName: string | null, runId: string | null = null): void {
   try {
+    if (isTelemetryExport(method, url)) return;
     if (perAction.size > 2000) perAction.clear();
     const n = (perAction.get(correlationId) ?? 0) + 1;
     perAction.set(correlationId, n);
     if (n > MAX_PER_ACTION) return;
-    pushEvent(new PendingCall(correlationId, new Date(), Math.max(0, Math.round(now() - startedAt)), url, method.toUpperCase(), status, errorName) as unknown as Event);
+    pushEvent(new PendingCall(correlationId, new Date(), Math.max(0, Math.round(now() - startedAt)), url, method.toUpperCase(), status, errorName, runId) as unknown as Event);
   } catch {
     // never disturb the app's call
   }
@@ -140,7 +158,7 @@ export function recordCall(correlationId: string, startedAt: number, url: string
 
 // ---------------------------------------------------------------- channels (Node)
 
-interface CallState { id: string; started: number; url: string; method: string; done: boolean }
+interface CallState { id: string; run: string | null; started: number; url: string; method: string; done: boolean }
 const undiciCalls = new WeakMap<object, CallState>();
 const httpCalls = new WeakMap<object, CallState>();
 const signOuts = new WeakMap<object, (status: number) => void>();
@@ -195,7 +213,7 @@ function onUndiciCreate(message: unknown): void {
     if (signOut) signOuts.set(request as object, signOut);
     const id = correlationForCall(origin);
     if (!id) return;
-    undiciCalls.set(request as object, { id, started: now(), url: origin + String(request.path ?? "/"), method: String(request.method ?? "GET"), done: false });
+    undiciCalls.set(request as object, { id, run: currentJobRun(), started: now(), url: origin + String(request.path ?? "/"), method: String(request.method ?? "GET"), done: false });
   } catch {
     // never disturb the call
   }
@@ -208,7 +226,7 @@ function onUndiciHeaders(message: unknown): void {
     const state = m?.request ? undiciCalls.get(m.request) : undefined;
     if (!state || state.done) return;
     state.done = true;
-    recordCall(state.id, state.started, state.url, state.method, Number(m?.response?.statusCode ?? 0), null);
+    recordCall(state.id, state.started, state.url, state.method, Number(m?.response?.statusCode ?? 0), null, state.run);
   } catch {
     // never disturb the call
   }
@@ -220,7 +238,7 @@ function onUndiciError(message: unknown): void {
     const state = m?.request ? undiciCalls.get(m.request) : undefined;
     if (!state || state.done) return;
     state.done = true;
-    recordCall(state.id, state.started, state.url, state.method, 0, m?.error?.name ?? "Error");
+    recordCall(state.id, state.started, state.url, state.method, 0, m?.error?.name ?? "Error", state.run);
   } catch {
     // never disturb the call
   }
@@ -237,7 +255,7 @@ function onHttpStart(message: unknown): void {
     if (signOut) signOuts.set(request as object, signOut);
     const id = correlationForCall(origin);
     if (!id) return;
-    httpCalls.set(request as object, { id, started: now(), url: origin + String(request.path ?? "/"), method: String(request.method ?? "GET"), done: false });
+    httpCalls.set(request as object, { id, run: currentJobRun(), started: now(), url: origin + String(request.path ?? "/"), method: String(request.method ?? "GET"), done: false });
   } catch {
     // never disturb the call
   }
@@ -250,7 +268,7 @@ function onHttpFinish(message: unknown): void {
     const state = m?.request ? httpCalls.get(m.request) : undefined;
     if (!state || state.done) return;
     state.done = true;
-    recordCall(state.id, state.started, state.url, state.method, Number(m?.response?.statusCode ?? 0), null);
+    recordCall(state.id, state.started, state.url, state.method, Number(m?.response?.statusCode ?? 0), null, state.run);
   } catch {
     // never disturb the call
   }
@@ -262,7 +280,7 @@ function onHttpError(message: unknown): void {
     const state = m?.request ? httpCalls.get(m.request) : undefined;
     if (!state || state.done) return;
     state.done = true;
-    recordCall(state.id, state.started, state.url, state.method, 0, m?.error?.name ?? "Error");
+    recordCall(state.id, state.started, state.url, state.method, 0, m?.error?.name ?? "Error", state.run);
   } catch {
     // never disturb the call
   }
@@ -285,6 +303,14 @@ function buildCallEvent(pending: PendingCall): Event | null {
     const data: Record<string, unknown> = { kind: "http" };
     const domain = url ? domainOf(url.host) : "";
     if (domain) data.host = domain;
+    // A host never sent: only what it is, and an internal one's port ("an internal service, :4318").
+    const kind = !domain && url ? hostKind(url.host) : null;
+    if (kind) {
+      data.host_kind = kind;
+      const port = Number(url!.port || (url!.protocol === "https:" ? 443 : 80));
+      if (kind === "internal" && port >= 1 && port <= 65535) data.port = port;
+    }
+    if (pending.runId) data.run_id = pending.runId;
     if (METHODS.has(pending.method)) data.method = pending.method;
     data.path = pathPattern(url ? url.pathname : "/");
     data.status_code = pending.status;
@@ -357,6 +383,25 @@ export function domainOf(host: string): string {
   if (labels.length < 2 || PRIVATE_SUFFIXES.has(labels[labels.length - 1]!)) return "";
   const keep = labels.length > 2 && labels[labels.length - 1]!.length === 2 && SECOND_LEVEL.has(labels[labels.length - 2]!) ? 3 : 2;
   return labels.slice(-keep).join(".");
+}
+
+// What a host that is never sent is: "internal" (a private or loopback address, a one-label name such
+// as a container's, a private suffix such as .local), "address" (a public address), null when it is no
+// host at all. Identical to ez_logs_agent's host_kind.
+export function hostKind(host: string): "internal" | "address" | null {
+  const full = host.toLowerCase();
+  if (full.length > 260 || !HOST.test(full)) return null;
+  const name = full.replace(/:\d+$/, "");
+  const ip = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+  if (ip) {
+    const [a, b] = [Number(ip[1]), Number(ip[2])];
+    if ([a, b, Number(ip[3]), Number(ip[4])].some((n) => n > 255)) return null;
+    const internal = a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
+      (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+    return internal ? "internal" : "address";
+  }
+  const labels = name.split(".");
+  return labels.length < 2 || PRIVATE_SUFFIXES.has(labels[labels.length - 1]!) ? "internal" : null;
 }
 
 export function callFailed(method: string, status: number): boolean {

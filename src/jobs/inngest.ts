@@ -181,6 +181,9 @@ export function ezlogsInngestMiddleware(): unknown {
 function inngestV4Hooks() {
   let runError: unknown = null;
   let ranStep: string | null = null;
+  // Steps this request started: past one (checkpointing, parallel steps), the job event can't say
+  // which step a call was in, so it carries no run id and its calls stay their own items.
+  let stepsStarted = 0;
   // Set once the run starts executing, which Inngest does only after the
   // request's signature checked out: an unsigned POST emits nothing.
   let executed = false;
@@ -207,6 +210,7 @@ function inngestV4Hooks() {
       const options = args?.stepInfo?.options;
       const name = options?.name ?? options?.id;
       ranStep = typeof name === "string" && name ? name : null;
+      stepsStarted += 1;
     },
     onStepError(args: { error?: unknown }) {
       runError = args?.error ?? runError;
@@ -260,6 +264,7 @@ function inngestV4Hooks() {
               jobId: runId,
               queue: event?.name ?? null,
               step: ranStep,
+              ...(stepsStarted > 1 ? { runId: null } : {}),
               retryCount: attempt,
               outcome: runError ? "failure" : "success",
               errorMessage: runError ? formatError(runError) : null,
@@ -384,7 +389,7 @@ export async function runInsideInngestCorrelation<T>(
   // Fresh actor scope: never the actor of the scope that called us.
   // Ended after the body, like a job's (see runJobWithCapture).
   const scoped = () => body().finally(endCorrelationScope);
-  return runWithCorrelation(id, () => runWithActorScope(scoped, actor));
+  return runWithCorrelation(id, () => runWithActorScope(scoped, actor), { jobRun: true });
 }
 
 function functionId(fn: InngestRunContext["fn"]): string | null {
