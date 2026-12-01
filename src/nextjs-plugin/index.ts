@@ -131,8 +131,9 @@ export function withEzlogsConfig<T extends object = NextConfig>(userConfig?: T):
     webpack(config, options): WebpackConfig {
       const merged = userWebpack ? userWebpack(config, options) : config;
       // Server-side only — capturing client bundles would emit events
-      // from the browser, which is out of scope.
-      if (!options.isServer) return merged;
+      // from the browser, which is out of scope. The one exception is the
+      // Server Action rewrite, which both sides must see alike.
+      if (!options.isServer) return installClientServerActionLoaders(merged, options);
       return installLoaders(merged, options);
     },
     // Next loads next.config from the project directory.
@@ -246,15 +247,17 @@ function mergeTurbopackConfig(
       `**/{app,src/app}/**/actions/**/*.${ext}`,
     ];
     for (const glob of actionGlobs) {
+      // Both sides, like webpack (serverActionRules): Next derives the action's id from its exported
+      // function in each, so a module rewritten on the server only gave the client an id the server did
+      // not know. No `as`: with it Turbopack names the module `actions.ts.ts` and cannot parse it (the
+      // proxy rule's lesson). The rewrite only appends plain JS, so the file keeps its own pipeline.
       ezlogsRules[glob] = {
-        condition: { not: "browser" },
         loaders: [
           {
             loader: loaderPath,
             options: { kind: "server-action" },
           },
         ],
-        as: `*.${ext}`,
       };
     }
 
@@ -391,40 +394,7 @@ function installLoaders(
     });
   }
 
-  // Server Actions — scoped to the conventional `actions/` directories.
-  // Running on every file broke Turbopack import resolution (the `as`
-  // hint doubled extensions on component imports). The loader fast-path
-  // still skips any file without a top-level "use server" directive.
-  const actionsActionsDir = resolve(projectDir, "actions");
-  const srcActionsDir = resolve(projectDir, "src/actions");
-  const appActionsDir = resolve(projectDir, "app/actions");
-  const srcAppActionsDir = resolve(projectDir, "src/app/actions");
-  newRules.push({
-    test: new RegExp(`\\.(${extPattern})$`),
-    include: [actionsActionsDir, srcActionsDir, appActionsDir, srcAppActionsDir],
-    use: [
-      {
-        loader: loaderPath,
-        options: { kind: "server-action", projectDir },
-      },
-    ],
-  });
-  // Sibling-style actions: app/<route>/actions.ts, src/app/<route>/actions.ts.
-  // Webpack rules can't combine include with a path-anchored regex easily,
-  // so we use a regex that matches files literally named "actions.<ext>"
-  // anywhere under app/ or src/app/.
-  const appDirForActions = resolve(projectDir, "app");
-  const srcAppDirForActions = resolve(projectDir, "src/app");
-  newRules.push({
-    test: new RegExp(`[/\\\\]actions\\.(${extPattern})$`),
-    include: [appDirForActions, srcAppDirForActions],
-    use: [
-      {
-        loader: loaderPath,
-        options: { kind: "server-action", projectDir },
-      },
-    ],
-  });
+  newRules.push(...serverActionRules(projectDir, extPattern, loaderPath));
 
   // Inline `"use server"` actions inside RSC route files. Anchored on
   // Next's closed set of conventional filenames (page/layout/template/
@@ -466,6 +436,40 @@ function installLoaders(
   return updated;
 }
 
+// Server Actions — scoped to the conventional `actions/` directories. Running on every file broke
+// Turbopack import resolution (the `as` hint doubled extensions on component imports). The loader
+// still skips any file without a top-level "use server" directive. Installed in the server AND the
+// client compilation: Next derives an action's id from its exported function's signature in each, so
+// a module rewritten on one side only gave the client an id the server did not know ("Server Action
+// … was not found"). In the client compilation Next replaces the module with references, so nothing
+// of the agent reaches the browser bundle.
+function serverActionRules(projectDir: string, extPattern: string, loaderPath: string): WebpackRule[] {
+  const actionDirs = ["actions", "src/actions", "app/actions", "src/app/actions"].map((d) => resolve(projectDir, d));
+  return [
+    {
+      test: new RegExp(`\\.(${extPattern})$`),
+      include: actionDirs,
+      use: [{ loader: loaderPath, options: { kind: "server-action", projectDir } }],
+    },
+    // Sibling-style actions: app/<route>/actions.ts, src/app/<route>/actions.ts.
+    {
+      test: new RegExp(`[/\\\\]actions\\.(${extPattern})$`),
+      include: [resolve(projectDir, "app"), resolve(projectDir, "src/app")],
+      use: [{ loader: loaderPath, options: { kind: "server-action", projectDir } }],
+    },
+  ];
+}
+
+// The client compilation gets the Server Action rules only (see serverActionRules).
+function installClientServerActionLoaders(config: WebpackConfig, context: WebpackContext): WebpackConfig {
+  const extPattern = (context.config.pageExtensions ?? ["tsx", "ts", "jsx", "js"]).join("|");
+  const updated = { ...config };
+  if (!updated.module) updated.module = {};
+  if (!updated.module.rules) updated.module.rules = [];
+  updated.module.rules = [...updated.module.rules, ...serverActionRules(context.dir, extPattern, resolveLoaderPath())];
+  return updated;
+}
+
 function resolveLoaderPath(): string {
   const here =
     typeof __dirname === "string"
@@ -495,8 +499,10 @@ function ownedByOtherRules(wrapProxy: boolean): TurbopackCondition[] {
     { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?route${ext}`) },
     { path: new RegExp(`(^|${sep})pages${sep}api${sep}`) },
     { path: new RegExp(`(^|${sep})middleware${ext}`) },
-    { path: new RegExp(`(^|${sep})actions${sep}`) },
-    { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?actions${ext}`) },
+    // Only a "use server" module belongs to the Server Action rule; any other server file there (a queue
+    // helper importing bullmq) keeps the import pass of the catch-all.
+    { all: [{ path: new RegExp(`(^|${sep})actions${sep}`) }, { content: /"use server"|'use server'/ }] },
+    { all: [{ path: new RegExp(`(^|${sep})app${sep}(.*${sep})?actions${ext}`) }, { content: /"use server"|'use server'/ }] },
     {
       all: [
         { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?(${INLINE_ROUTE_FILENAMES.join("|")})${ext}`) },

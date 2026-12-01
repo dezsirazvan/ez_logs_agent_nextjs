@@ -173,6 +173,10 @@ function loaderImpl(this: PitchContext, source: string): string {
   const root = (options.projectDir as string | undefined) ?? this.rootContext ?? process.cwd();
   const rootEntry =
     isRootEntryFile(this.resourcePath, root, "middleware") || isRootEntryFile(this.resourcePath, root, "proxy");
+  // A Server Action rule also runs in the browser build (the action ids must match): there it may only
+  // rewrite a "use server" module, which Next then replaces with references. Any other file under
+  // actions/ is left alone, so no server import reaches a client bundle.
+  if (kind === "server-action" && !hasFileLevelUseServer(source)) return source;
   if (!rootEntry) source = rewriteInstrumentedImports(source, this.resourcePath);
   if (kind === "instrumented-imports") return source;
 
@@ -538,10 +542,13 @@ function rewriteServerActionFile(source: string): string {
     "",
     "// --- ezlogs-nextjs auto-wrap server action (build-time) ---",
     `import { captureServerActionExport as __ezlogs_capture_sa } from "${PACKAGE_NAME}";`,
-    ...detected.map(
-      (name) =>
-        `export const ${name} = __ezlogs_capture_sa(${ALREADY_WRAPPED_MARKER}${name}, ${JSON.stringify(name)});`,
-    ),
+    // Each export stays an exported async function: Next's Server Actions transform makes a client
+    // reference only for exported functions, so `export const x = wrap(...)` left a component that
+    // imports the action with "x is not a function" (or an id the server could not find).
+    ...detected.flatMap((name) => [
+      `const __ezlogs_sa_${name} = __ezlogs_capture_sa(${ALREADY_WRAPPED_MARKER}${name}, ${JSON.stringify(name)});`,
+      `export async function ${name}(...args) { return __ezlogs_sa_${name}(...args); }`,
+    ]),
     "// --- end ezlogs-nextjs auto-wrap server action ---",
     "",
   ].join("\n");

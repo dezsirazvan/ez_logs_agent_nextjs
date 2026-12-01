@@ -3,6 +3,14 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.27] — 2026-12-01
+
+### Fixed
+- **Server Actions imported by a client component work again.** With `withEzlogsConfig`, a `"use server"` module (`app/actions.ts`, `src/app/actions.ts`, `actions/…`) that a client component imports broke: with webpack the server answered "Server Action … was not found" (404); with Turbopack (`next dev --turbo`, the default of create-t3-app and of Next 16) the page did not build ("Could not parse module 'actions.ts.ts'"). Forms posted from a server component were not affected. Two causes: the module was rewritten for the server only, and Next derives an action's id from its exported function on each side, so the browser sent an id the server never registered; and Turbopack's `as` hint renamed the file `actions.ts.ts`. The rewrite now runs in both builds (in the browser build Next replaces the module with references, so no agent code reaches the bundle, and any other file under `actions/` is left alone there; on the server such a file keeps its instrumented imports), each action stays an exported async function, and the Turbopack rule has no `as`. Found by installing the agent into a create-t3-app clinic app.
+
+### Security
+- **A generated token sent under a plain name is hidden.** Request bodies, query params and GraphQL variables now hide any value shaped like a generated token (16+ characters with lower case, upper case and a digit, or 32+ hex digits, such as an invitation link's token posted as `invitation`), whatever its name. Before, only names that say "token" were hidden there; the shape rule covered job arguments only. A value under an id key (`invitation_id`, `userId`) and a Server Action's positional argument (`arg0`, which keeps its id-shaped values) stay. The same rule as the Rails gem 0.2.31 and the server.
+
 ## [0.4.26] — 2026-11-30
 
 ### Fixed

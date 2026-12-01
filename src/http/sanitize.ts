@@ -163,7 +163,8 @@ export function sanitizeRequestParams(
 
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(cleaned)) {
-    out[key] = sanitizeValue(key, cleaned[key], 0, userPatterns);
+    // A generated token sent under a plain name ("invitation" => "779b08…") is a secret all the same.
+    out[key] = maskGeneratedTokens(sanitizeValue(key, cleaned[key], 0, userPatterns), key);
   }
   return out;
 }
@@ -373,8 +374,17 @@ const GENERATED_TOKEN = /^(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=\D*\d)[A-Za-z0-9_-]
 // "user_2NNE…" or Stripe "cus_…" id says which record a job ran on), never masked.
 const ID_KEY = /(?:^|_)ids?$|[a-z0-9]Ids?$/;
 
+// A hex secret (an invitation or reset token, 32+ hex digits) has no upper case for GENERATED_TOKEN to see.
+const HEX_TOKEN = /^(?=\D*\d)[0-9a-fA-F]{32,}$/;
+
+// A Server Action's positional argument ("arg0"): its own rule keeps id-shaped values (a nanoid). Same as the server.
+const POSITIONAL_ARG = /^arg\d+$/;
+
 export function maskGeneratedTokens(value: unknown, key: string | null = null): unknown {
-  if (typeof value === "string") return GENERATED_TOKEN.test(value) && !(key !== null && ID_KEY.test(key)) ? "[FILTERED]" : value;
+  if (typeof value === "string") {
+    const token = GENERATED_TOKEN.test(value) || HEX_TOKEN.test(value);
+    return token && !(key !== null && (ID_KEY.test(key) || POSITIONAL_ARG.test(key))) ? "[FILTERED]" : value;
+  }
   if (Array.isArray(value)) return value.map((v) => maskGeneratedTokens(v, key));
   if (value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k, v]) => [k, maskGeneratedTokens(v, k)]));
