@@ -73,6 +73,8 @@ interface CorrelationScope {
   drizzleTx?: unknown;
   /** Supabase Auth confirmed a sign-out during this request (http/outbound-capture.ts signOutWatch). */
   signedOut?: boolean;
+  /** Someone signed in during this request: the app's own hook named them only from the cookies it set. */
+  signedIn?: boolean;
   /**
    * A job run's own random id (16 hex): sent on its job event and on every outside call made in it,
    * so the server says a call under the run that made it (the same execution, never time).

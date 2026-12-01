@@ -3,6 +3,15 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.28] — 2026-12-01
+
+### Added
+- **An Auth.js sign-in names who signed in and reads "Signed in".** A credentials sign-in (`signIn("credentials", …)`) set the session cookie in its response, after the actor hook had run, and `authJsActor`'s `auth()` reads only the cookies Next received: the request read "Submitted sign-in" with no person. When the hook finds nobody before the handler and the request carries an Auth.js session cookie afterwards (`authjs.session-token`, `next-auth.session-token`, any prefix or chunk), `authJsActor` now asks `auth({ req, res })` with that request's own cookies, Auth.js's API-route form. A request on which the app's own hook names someone only from the cookies the handler set is sent as `signed_in: true`, the proof the Rails gem sends from Warden; nothing from the cookie is sent.
+- **The GraphQL field an operation calls (`graphql_field`).** Beside the operation name the client chose (`AssignToMe`), the one root field of the selected operation (`assignTicket`): the API's own name for what was done. Sent only when the operation is the only or the named one and calls exactly one field; aliases name the field they stand for, `__typename` is not one. A small tokenizer reads the query text (strings, comments and block strings are skipped); same rule and shared test vectors as the Rails gem 0.2.32. Optional field; nothing to configure.
+
+### Fixed
+- **A refused client-side Auth.js sign-in is a failure.** `signIn(..., { redirect: false })` gets its refusal as `200 { "url": "/login?error=CredentialsSignin" }` (header `X-Auth-Return-Redirect`); it was recorded as a success. It now reads like the redirect it stands for: a failure with the reason the URL names, same-origin URLs only.
+
 ## [0.4.27] — 2026-12-01
 
 ### Fixed

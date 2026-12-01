@@ -31,9 +31,11 @@ interface AuthJsSession {
 export interface AuthJsActorOptions {
   /**
    * The user's `auth()` helper from their `auth.ts` config (Auth.js v5+).
-   * Called with no arguments; returns the current session or null.
+   * Called with no arguments (the request Next is serving); after a sign-in, with the request's
+   * own cookies (`auth({ req, res })`, Auth.js's API-route form). Returns the session or null.
    */
-  auth: () => Promise<AuthJsSession | null> | AuthJsSession | null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  auth: (...args: any[]) => Promise<AuthJsSession | null> | AuthJsSession | null;
 }
 
 /**
@@ -41,10 +43,21 @@ export interface AuthJsActorOptions {
  * the user-supplied Auth.js v5 `auth()` helper. Returns null on no
  * session or on any thrown error.
  */
+// Auth.js's own session cookie (v5 `authjs.`, v4 `next-auth.`), secure prefixes and chunks included.
+const SESSION_COOKIE = /(?:^|;\s*)(?:__Secure-|__Host-)?(?:authjs|next-auth)\.session-token(?:\.\d+)?=[^;\s]/;
+
 export function authJsActor(options: AuthJsActorOptions): ActorFromRequest {
-  return async (): Promise<ActorContext | null> => {
+  return async (request): Promise<ActorContext | null> => {
     try {
-      const session = await Promise.resolve(options.auth());
+      let session = await Promise.resolve(options.auth());
+      // `auth()` reads the cookies Next received. A sign-in's session cookie exists only in the
+      // request the agent asks about after the handler (capture.ts retryActorHookWithNewCookies):
+      // read that request's own cookies, the way Auth.js reads an API route's.
+      const headers = (request as { headers?: Headers } | null)?.headers;
+      const cookie = typeof headers?.get === "function" ? headers.get("cookie") ?? "" : "";
+      if (!session?.user && SESSION_COOKIE.test(cookie)) {
+        session = await Promise.resolve(options.auth({ req: { headers }, res: { headers: new Headers() } }));
+      }
       const user = session?.user;
       if (!user) return null;
 

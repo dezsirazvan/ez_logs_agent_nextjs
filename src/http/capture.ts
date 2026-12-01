@@ -37,6 +37,7 @@ import {
 import { classifyUserAgent, type AgentDetection } from "../user-agent-detector.js";
 import {
   current as currentCorrelation,
+  currentScope,
   endCorrelationScope,
   resolveCorrelation,
   runWithCorrelation,
@@ -216,7 +217,8 @@ export function captureRoute<TArgs extends unknown[], TResult extends Response |
             const trpcRoute = isTrpcRoute(snapshot.rawParams, context.routeModulePath ?? null);
             responseErrorMessage =
               (await readResponseErrorMessage(response, trpcRoute)) ??
-              authRedirectError(snapshot.url, response.status, response.headers.get("location"));
+              authRedirectError(snapshot.url, response.status, response.headers.get("location")) ??
+              (await authReturnRedirectError(request as Request, response, snapshot.url));
             // tRPC's httpBatchStreamLink answers 200 and puts a failed
             // call's error in a later line of the streamed body.
             const trpcStream =
@@ -2765,6 +2767,28 @@ function redirectErrorReason(location: unknown, requestHost: string | null): str
   }
 }
 
+/**
+ * Auth.js answers a client-side `signIn(..., { redirect: false })` (header `X-Auth-Return-Redirect`)
+ * with 200 and the redirect it would have made as JSON (`{ "url": "/login?error=CredentialsSignin" }`):
+ * the same refusal as authRedirectError, read from the body.
+ */
+async function authReturnRedirectError(request: Request, response: Response, url: URL): Promise<string | null> {
+  try {
+    if (response.status !== 200 || !request.headers?.has?.("x-auth-return-redirect")) return null;
+    // Only an auth route's plain JSON answer (never a stream, ndjson or any other route a client adds the header to):
+    // the body is read before the response goes back.
+    if (!isAuthPath(url.pathname)) return null;
+    if (!/^application\/json\s*(;|$)/i.test(response.headers.get("content-type") ?? "")) return null;
+    if (Number(response.headers.get("content-length") ?? 0) > MAX_ERROR_BODY_LENGTH) return null;
+    const text = await response.clone().text();
+    if (!text || text.length > MAX_ERROR_BODY_LENGTH) return null;
+    const body = safeJsonParse(text) as { url?: unknown } | null;
+    return body && typeof body.url === "string" ? redirectErrorReason(body.url, url.host) : null;
+  } catch {
+    return null;
+  }
+}
+
 function authRedirectError(url: URL, status: number | null | undefined, location: unknown): string | null {
   if (typeof status !== "number" || status < 300 || status >= 400) return null;
   return redirectErrorReason(location, url.host);
@@ -2867,7 +2891,12 @@ async function retryActorHookWithNewCookies(
     const headers = new Headers(base ?? undefined);
     headers.set("cookie", cookie);
     const result = await Promise.resolve(hook({ headers, method, url } as unknown as Request));
-    if (result) applyActorFromHookAndUa(result, headers.get("user-agent"));
+    if (result) {
+      applyActorFromHookAndUa(result, headers.get("user-agent"));
+      // Nobody before the handler, someone from the cookies it set: this request signed them in.
+      const scope = currentScope();
+      if (scope && getCurrentActor()) scope.signedIn = true;
+    }
   } catch (error) {
     logger.debug(`actorFromRequest hook (after the handler) failed: ${describeError(error)}`);
   }

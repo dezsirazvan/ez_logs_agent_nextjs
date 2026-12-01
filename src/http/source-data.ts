@@ -42,6 +42,8 @@ export interface GraphqlMetadata {
   graphql_operation: string;
   graphql_type: "query" | "mutation" | "subscription" | null;
   graphql_variables: Record<string, unknown> | null;
+  /** The one root field the operation calls (graphql.ts rootFieldOf); absent when not exactly one. */
+  graphql_field?: string;
 }
 
 export function buildHttpSourceData(
@@ -61,6 +63,9 @@ export function buildHttpSourceData(
   };
   // Supabase Auth confirmed a sign-out inside this request (outbound-capture.ts signOutWatch).
   if (currentScope()?.signedOut) source.signed_out = true;
+  // The app's own actor hook named someone only from the session cookies this request set
+  // (capture.ts retryActorHookWithNewCookies): the proof the Ruby agent sends from Warden.
+  if (currentScope()?.signedIn) source.signed_in = true;
 
   // For Server Actions, parse the camelCase action name into a verb +
   // entity pair. The dashboard's NLP layer uses these to render
@@ -84,6 +89,7 @@ export function buildHttpSourceData(
     if (input.graphql.graphql_variables) {
       source.graphql_variables = input.graphql.graphql_variables;
     }
+    if (input.graphql.graphql_field) source.graphql_field = input.graphql.graphql_field;
   } else {
     const params = sanitizeRequestParams(input.rawParams, input.excludedVariableKeys);
     if (params !== null) source.request_params = params;

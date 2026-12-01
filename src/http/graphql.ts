@@ -47,12 +47,14 @@ export function parseGraphqlBody(
     inferOperationTypeFromName(operationName);
 
   const sanitizedVariables = sanitizeRequestParams(obj.variables, excludedVariableKeys);
+  const field = rootFieldOf(queryString, obj.operationName);
 
   return {
     metadata: {
       graphql_operation: operationName ?? "anonymous",
       graphql_type: operationType,
       graphql_variables: sanitizedVariables,
+      ...(field ? { graphql_field: field } : {}),
     },
   };
 }
@@ -118,3 +120,87 @@ function isPlainObject(value: unknown): boolean {
 
 /** Re-export so call sites in instrumentation can match excluded paths. */
 export { pathMatches };
+
+// One GraphQL token: a punctuator or a name. Strings, numbers, comments, commas and spaces are
+// skipped (a brace inside them is text, never structure).
+const TOKEN = /"""(?:\\"""|[^])*?"""|"(?:\\[^]|[^"\\\n])*"|#[^\n\r]*|\.\.\.|[{}()[\]:@$!=|&]|[_A-Za-z][_0-9A-Za-z]*|-?\d[\w.+-]*|[ \t\n\r,\uFEFF]+|[^]/g;
+
+function graphqlTokens(query: string): string[] | null {
+  const out: string[] = [];
+  for (const [t] of query.matchAll(TOKEN)) {
+    if (t.startsWith('"') || t.startsWith("#") || /^[ \t\n\r,\uFEFF]/.test(t) || /^-?\d/.test(t)) continue;
+    if (t.length === 1 && !/[{}()[\]:@$!=|&_A-Za-z]/.test(t)) return null; // not GraphQL
+    out.push(t);
+  }
+  return out;
+}
+
+/**
+ * The one root field the request's operation calls (`addComment` in `mutation Reply { addComment(...) }`):
+ * the API's own name for what was done, where the operation name is whatever the client chose. An
+ * alias names the field it stands for; `__typename` is not one. Null when the operation is not the
+ * only one or the named one, calls several fields, spreads a fragment at its root, or does not parse.
+ */
+export function rootFieldOf(query: unknown, operationName: unknown): string | null {
+  if (typeof query !== "string" || query.length === 0 || query.length > 100_000) return null;
+  const tokens = graphqlTokens(query);
+  if (!tokens) return null;
+
+  // Each operation: its name and the index of its selection set's "{".
+  const operations: Array<{ name: string | null; start: number }> = [];
+  let i = 0;
+  const skipGroup = (open: string, close: string): boolean => {
+    let depth = 0;
+    for (; i < tokens.length; i++) {
+      if (tokens[i] === open) depth++;
+      else if (tokens[i] === close && --depth === 0) {
+        i++;
+        return true;
+      }
+    }
+    return false;
+  };
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (t === "{") {
+      operations.push({ name: null, start: i });
+      if (!skipGroup("{", "}")) return null;
+    } else if (t === "query" || t === "mutation" || t === "subscription" || t === "fragment") {
+      i++;
+      const name = /^[_A-Za-z]/.test(tokens[i] ?? "") ? tokens[i]! : null;
+      // Variables, directives and a fragment's type condition, up to the selection set.
+      while (i < tokens.length && tokens[i] !== "{") {
+        if (tokens[i] === "(") {
+          if (!skipGroup("(", ")")) return null;
+        } else i++;
+      }
+      if (i >= tokens.length) return null;
+      if (t !== "fragment") operations.push({ name, start: i });
+      if (!skipGroup("{", "}")) return null;
+    } else return null;
+  }
+
+  const wanted = typeof operationName === "string" && operationName ? operationName : null;
+  const picked = wanted ? operations.filter((op) => op.name === wanted) : operations;
+  if (picked.length !== 1) return null;
+
+  const fields: string[] = [];
+  let depth = 0;
+  let parens = 0;
+  for (let j = picked[0]!.start; j < tokens.length; j++) {
+    const t = tokens[j]!;
+    if (t === "{") depth++;
+    else if (t === "}") {
+      if (--depth === 0) break;
+    } else if (t === "(") parens++;
+    else if (t === ")") parens--;
+    else if (depth === 1 && parens === 0) {
+      if (t === "...") return null;
+      if (!/^[_A-Za-z]/.test(t) || tokens[j - 1] === "@" || tokens[j - 1] === ":") continue;
+      const field = tokens[j + 1] === ":" ? tokens[j + 2] : t;
+      if (!field || !/^[_A-Za-z]/.test(field)) return null;
+      if (field !== "__typename") fields.push(field);
+    }
+  }
+  return fields.length === 1 ? fields[0]! : null;
+}
