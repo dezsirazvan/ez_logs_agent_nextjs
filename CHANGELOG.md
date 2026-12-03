@@ -3,6 +3,11 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.29] — 2026-12-03
+
+### Changed
+- **The startup line shows a server key the way it shows any EZLogs key.** New installs use a server key (`ezlsrv_…`): it can only send to EZLogs, never read. The line now reads `[ezlogs] capturing → app.ezlogs.io (key ezlsrv_abcdefgh…)`, the key's kind prefix and its first 8 characters, as for an `ezl_` key; before, a server key showed no hint. Nothing else changes; any key keeps working.
+
 ## [0.4.28] — 2026-12-01
 
 ### Added

@@ -86,8 +86,9 @@ const STARTUP_ANNOUNCED_KEY = Symbol.for("ezlogs-nextjs:startupAnnounced");
 /**
  * One line per process at the default log level, so "is it on?" is
  * answerable from the terminal: where events go and which key, shown
- * the way the dashboard's Install & keys page shows it (`ezl_` + first
- * 8 characters). Missing config says so instead.
+ * the way the dashboard's Install & keys page shows it (the key's kind
+ * prefix, `ezl_` or `ezlsrv_`, + first 8 characters). Missing config says
+ * so instead.
  */
 function announceStartup(serverUrl: string | null, projectToken: string | null): void {
   const g = globalThis as Record<symbol, unknown>;
@@ -103,9 +104,10 @@ function announceStartup(serverUrl: string | null, projectToken: string | null):
   } catch {
     // keep the raw value; warnIfInsecureServerUrl covers malformed URLs
   }
-  // Other token shapes get no hint: only the dashboard's own prefix is shown.
+  // Other token shapes get no hint: only the dashboard's own prefixes are shown.
+  const prefix = /^ezl[a-z]{0,6}_/.exec(projectToken)?.[0];
   const project =
-    projectToken.startsWith("ezl_") && projectToken.length >= 24 ? ` (key ${projectToken.slice(0, 12)}…)` : "";
+    prefix && projectToken.length >= prefix.length + 20 ? ` (key ${projectToken.slice(0, prefix.length + 8)}…)` : "";
   logger.notice(`capturing → ${host}${project}`);
 }
 

@@ -181,7 +181,7 @@ Keep yours and add to it:
 
 ```bash
 # .env.local
-EZLOGS_PROJECT_TOKEN=ezl_your_api_key_here
+EZLOGS_PROJECT_TOKEN=ezlsrv_your_server_key
 ```
 
 Restart your dev server. The terminal shows this line once per server

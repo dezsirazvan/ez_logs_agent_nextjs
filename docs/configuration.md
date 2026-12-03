@@ -8,7 +8,7 @@ All options have sensible defaults. **Only `projectToken` is required.**
 
 ```ts
 ezlogs.init({
-  projectToken: "ezl_your_api_key_here",
+  projectToken: process.env.EZLOGS_PROJECT_TOKEN!, // your app's server key (ezlsrv_…), from the environment
 });
 ```
 
@@ -19,7 +19,7 @@ ezlogs.init({
   // ==========================================
   // Required
   // ==========================================
-  projectToken: "ezl_your_api_key_here",
+  projectToken: process.env.EZLOGS_PROJECT_TOKEN!, // your app's server key (ezlsrv_…), from the environment
 
   // Optional. Default: process.env.EZLOGS_SERVER_URL, else
   // "https://app.ezlogs.io". Set only if you self-host.
