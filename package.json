@@ -1,7 +1,7 @@
 {
   "name": "ezlogs-nextjs",
-  "version": "0.4.29",
-  "description": "EZLogs agent for Next.js \u2014 capture HTTP, database, and background-job events as plain-English Action cards.",
+  "version": "0.4.30",
+  "description": "EZLogs agent for Next.js — capture HTTP, database, and background-job events as plain-English Action cards.",
   "keywords": [
     "activity-log",
     "audit-log",

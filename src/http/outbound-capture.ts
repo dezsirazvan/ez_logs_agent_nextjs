@@ -452,17 +452,27 @@ function isOwnOrExcluded(origin: string): boolean {
 // The app's own data stores reached over HTTP: its Supabase project and its Upstash Redis. Their
 // writes already show as data changes; their calls are not outside calls. Found from the env and
 // from every Supabase client the agent wraps (a client built from any other setting).
-let ownStores: Set<string> | null = null;
+// On globalThis: Next loads this module more than once (instrumentation and each route's chunk), and a
+// client wrapped in a route must count for the fetch patch installed from instrumentation.
+const OWN_STORES_KEY = Symbol.for("ezlogs-nextjs:own-data-stores");
 function ownDataStores(): Set<string> {
-  if (ownStores) return ownStores;
+  const g = globalThis as unknown as Record<symbol, Set<string> | undefined>;
+  const existing = g[OWN_STORES_KEY];
+  if (existing) return existing;
   const env = typeof process !== "undefined" ? process.env ?? {} : {};
-  ownStores = new Set(
+  const stores = new Set(
     [env.NEXT_PUBLIC_SUPABASE_URL, env.SUPABASE_URL, env.UPSTASH_REDIS_REST_URL, env.KV_REST_API_URL]
       .filter((u): u is string => typeof u === "string" && u.length > 0)
       .map(hostnameOf)
       .filter(Boolean),
   );
-  return ownStores;
+  g[OWN_STORES_KEY] = stores;
+  return stores;
+}
+
+/** The app's own Supabase project or Upstash Redis (from the env or a wrapped client). */
+export function isOwnDataStore(hostname: string): boolean {
+  return ownDataStores().has(hostname.toLowerCase());
 }
 
 /** A data store the app reaches over HTTP (a wrapped Supabase client's URL): never an outside call. */
@@ -478,6 +488,6 @@ export function addOwnDataStore(url: unknown): void {
 /** Tests: forget memoized state. */
 export function _resetOutboundForTests(): void {
   perAction.clear();
-  ownStores = null;
+  delete (globalThis as unknown as Record<symbol, unknown>)[OWN_STORES_KEY];
   serverFor = null;
 }

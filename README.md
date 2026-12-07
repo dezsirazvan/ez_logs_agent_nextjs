@@ -635,6 +635,17 @@ event. EZLogs is best-effort, not guaranteed delivery.
   exposes for supabase-js). Untagged writes show up as their own
   actions without an actor. An inbound `x-ezlogs-correlation-id` is
   honored only in the agent's own format and if under an hour old.
+- **The correlation header goes only to your own services.** Outgoing
+  `fetch` calls made during a request or job carry `x-correlation-id`
+  only to your internal network (localhost, private addresses, Docker
+  and Kubernetes service names, `*.internal`, `*.local`), the hosts
+  your app answers on and their subdomains (also from `VERCEL_URL`,
+  `VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`,
+  `NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_APP_URL`, `APP_URL`, `SITE_URL`),
+  your own Supabase project
+  and Upstash Redis, and the hosts in `correlationHosts`
+  (`["api.example.com", "*.example.com"]`). Never to a third party
+  (Stripe, OpenAI, AWS). `patchGlobalFetch: false` turns it off.
 - **A DB change's actor is the one its writer stored.** The agent sets
   the actor id next to the correlation id on tagged writes (`pg`,
   postgres.js, Prisma), so a row keeps its writer's actor even when

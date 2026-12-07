@@ -12,9 +12,10 @@
 //
 // Behavior:
 //   - On init, if `patchGlobalFetch !== false`, we wrap globalThis.fetch.
-//   - Each outgoing call gets `X-Correlation-ID: <current()>` injected,
-//     but only if (a) we're inside an active correlation scope AND
-//     (b) the caller hasn't already set the header.
+//   - Each outgoing call to the app's own services (own-hosts.ts) gets
+//     `X-Correlation-ID: <current()>` injected, but only if (a) we're inside
+//     an active correlation scope AND (b) the caller hasn't already set the
+//     header. Never on a call to a third party.
 //   - The patch is idempotent: applying it twice is a no-op.
 //   - It's reversible via `unpatchGlobalFetch()` (used in tests).
 
@@ -23,6 +24,7 @@ import { configuration } from "../configuration.js";
 import { logger } from "../logger.js";
 import { channelsRecordCalls, correlationForCall, now, recordCall, signOutWatch } from "./outbound-capture.js";
 import { loadNodeBuiltin } from "../node-builtin.js";
+import { isOwnHost } from "./own-hosts.js";
 
 const HEADER = "x-correlation-id";
 
@@ -46,7 +48,8 @@ export function patchGlobalFetch(): void {
     let enriched: { input: Parameters<typeof fetch>[0]; init: Parameters<typeof fetch>[1] } = { input, init };
     try {
       // Never the agent's own POST to EZLogs: on serverless its flush runs inside the request.
-      if (!toEzlogsServer(input)) enriched = injectHeader(input, init, id);
+      // Only to the app's own services, never a third party's API (own-hosts.ts).
+      if (!toEzlogsServer(input) && isOwnHost(hostOf(urlOf(input)))) enriched = injectHeader(input, init, id);
     } catch (error) {
       // Never break a host fetch call — log and pass through unchanged.
       logger.debug(`outgoing-fetch injection failed: ${describeError(error)}`);
@@ -91,6 +94,7 @@ function onUndiciRequest(message: unknown): void {
     const id = currentCorrelation();
     if (!id || hasCorrelationHeader(request.headers)) return;
     if (sameOrigin(String(request.origin ?? ""), configuration().serverUrl)) return;
+    if (!isOwnHost(hostOf(String(request.origin ?? "")))) return;
     request.addHeader(HEADER, id);
   } catch (error) {
     logger.debug(`outgoing request header injection failed: ${describeError(error)}`);
@@ -174,6 +178,14 @@ function injectHeader(
 }
 
 // ---------------------------------------------------------------- Edge measuring and self-skip
+
+function hostOf(url: string): string | null {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return null;
+  }
+}
 
 function urlOf(input: Parameters<typeof fetch>[0]): string {
   if (typeof input === "string") return input;

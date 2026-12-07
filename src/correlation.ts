@@ -26,6 +26,7 @@ import { createScopedStorage } from "./edge-fallback.js";
 // Cycle with actor.ts (it reads `scopeExpired`): both only call each
 // other's functions at run time, never at module load.
 import { runWithActorScope } from "./actor.js";
+import { noteOwnHost } from "./http/own-hosts.js";
 
 /**
  * HTTP header carrying the agent's correlation id between hops.
@@ -203,6 +204,8 @@ export interface HeadersLike {
  */
 export function resolveCorrelation(headers: HeadersLike | null | undefined): string {
   if (!headers) return generate();
+  // The host this app answers on: its own calls back to itself keep the action (http/own-hosts.ts).
+  noteOwnHost(safeRead(headers, "x-forwarded-host") ?? safeRead(headers, "host"));
 
   const ezlogs = safeRead(headers, CORRELATION_HEADER);
   if (ezlogs && isTrustedInboundId(ezlogs)) return ezlogs;

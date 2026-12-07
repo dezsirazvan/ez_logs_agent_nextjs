@@ -137,8 +137,14 @@ export interface InitOptions {
    * classifier you supply.
    */
   isServerActionError?: ServerActionErrorClassifier;
-  /** Patch globalThis.fetch to inject X-Correlation-ID. Default true. */
+  /**
+   * Patch globalThis.fetch to inject X-Correlation-ID on calls to the app's own services (its internal
+   * network, the hosts it answers on and their subdomains, `correlationHosts`), never a third party.
+   * Default true.
+   */
   patchGlobalFetch?: boolean;
+  /** The app's own services on other domains that get X-Correlation-ID too ("api.example.com", "*.example.com"). Default []. */
+  correlationHosts?: string[];
   /**
    * Record calls to outside services (Stripe, Resend, OpenAI, ...) as steps of the action that
    * made them: host's domain, method, path pattern, status, time. Never a body, query or header.
@@ -367,6 +373,7 @@ export class Configuration {
   retryAttempts = 3;
   logLevel: LogLevel = "warn";
   patchGlobalFetch = true;
+  correlationHosts: string[] = [];
   captureOutbound = true;
   excludedHosts: string[] = [];
   actorFromSupabase = true;
@@ -431,6 +438,7 @@ export class Configuration {
     }
     if (options.captureOutbound !== undefined) this.captureOutbound = options.captureOutbound;
     if (options.excludedHosts) this.excludedHosts = [...options.excludedHosts];
+    if (options.correlationHosts) this.correlationHosts = [...options.correlationHosts];
     if (options.allowInsecureTransport !== undefined) {
       this.allowInsecureTransport = options.allowInsecureTransport;
     }

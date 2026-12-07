@@ -3,6 +3,12 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.30] — 2026-12-07
+
+### Changed
+- **x-correlation-id goes only to your own services.** It was added to every outgoing `fetch` made during a request or job, third parties included (Stripe, OpenAI, AWS). It was an opaque id and carried no data, but a strict API that refuses or signs unknown headers could reject the call. Now it goes only to your internal network (localhost, private addresses, Docker and Kubernetes service names, `*.internal`, `*.local`), the hosts your app answers on and their subdomains (seen on its requests, and named by `VERCEL_URL` and the other URL settings below, so a worker knows them too), your own Supabase project and Upstash Redis (a supabase-js write still joins its request), and the hosts you list in the new `correlationHosts` option (`"api.example.com"`, `"*.example.com"`). Calls to anyone else are still recorded as steps, without the header. `patchGlobalFetch: false` still turns it off. Same rule as ez_logs_agent 0.2.34.
+- **Action needed only if** one of your services calls another of yours on a domain that is neither internal, nor a host this app answers on (or its subdomain), nor named by `VERCEL_URL`, `VERCEL_PROJECT_PRODUCTION_URL`, `VERCEL_BRANCH_URL`, `NEXT_PUBLIC_SITE_URL`, `NEXT_PUBLIC_APP_URL`, `APP_URL` or `SITE_URL`: list it in `correlationHosts`, or those calls start a new action instead of joining the one that made them.
+
 ## [0.4.29] — 2026-12-03
 
 ### Changed
