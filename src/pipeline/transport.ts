@@ -9,6 +9,7 @@
  * via AbortController (10s — matches Ruby's read_timeout).
  */
 
+import { noteSendResult } from "./serverless.js";
 import { configuration } from "../configuration.js";
 import { logger } from "../logger.js";
 import type { Event } from "../event-builder.js";
@@ -30,7 +31,7 @@ export function batches(events: Event[]): Event[][] {
     try {
       bytes = JSON.stringify(event).length;
     } catch {
-      bytes = 0;
+      continue; // an event JSON can't encode is dropped alone, never the post with it
     }
     if (size + bytes > MAX_BATCH_BYTES && result[result.length - 1]!.length > 0) {
       result.push([]);
@@ -76,17 +77,21 @@ export const transport = {
 
       if (response.status >= 200 && response.status < 300) {
         logger.debug(`Transport send succeeded (${response.status})`);
+        noteSendResult(true);
         return "success";
       }
       if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
         logger.error(`Transport send refused (${response.status}), not retried`);
+        noteSendResult(false);
         return "rejected";
       }
       logger.error(`Transport send failed (${response.status})`);
+      noteSendResult(false);
       return "failure";
     } catch (error) {
       const desc = describeError(error);
       logger.error(`Transport send failed: ${desc}`);
+      noteSendResult(false);
       return "failure";
     } finally {
       clearTimeout(timer);

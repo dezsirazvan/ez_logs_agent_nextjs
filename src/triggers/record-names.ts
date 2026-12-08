@@ -43,9 +43,10 @@ SELECT c.relname AS table_name, k.attname AS pk,
                     AND lower(replace(a.attname, '_', '')) ~ '(firstname|lastname|fullname|givenname|familyname|displayname|email|phone)')
  ORDER BY greatest(c.reltuples, 0), c.oid`;
 
-// A table of people or of the accounts they belong to, by its name (whole or its last word), singular:
-// the Supabase install's people_table and the server's Summary::Headline::CONTEXT_FK_SKIP.
-const PEOPLE = /^(user|owner|author|creator|assignee|reporter|account|company|tenant|organization|org|team|workspace|member|customer|client|profile|person|contact|employee|people)$/;
+// A table of people, of the roles they play or of the accounts they belong to, by its name (whole or its
+// last word), singular: the Supabase install's people_table and the server's
+// RecordNameSnapshot::PEOPLE_TABLE_NOUNS (a server spec keeps the three lists the same).
+const PEOPLE = /^(user|owner|author|creator|assignee|reporter|account|company|tenant|organization|org|team|workspace|member|customer|client|profile|person|contact|employee|recipient|invitee|inviter|sender|approver|reviewer|requester|actor|parent|people)$/;
 
 function singular(name: string): string {
   const t = name.toLowerCase().replace(/_/g, "");

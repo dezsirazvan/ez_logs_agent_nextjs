@@ -29,7 +29,9 @@
 // and writes hidden in a function call (`select my_fn()`).
 
 import { configuration } from "../configuration.js";
+import { isWriteSql } from "./sql-write.js";
 import { getDatabaseContext, type DatabaseContextSnapshot } from "../triggers/context.js";
+import { noteTaggedWrite } from "../triggers/reader.js";
 
 /** The parts of a postgres.js `Query` (a lazy Promise subclass) we use. */
 interface PgJsQuery extends Promise<unknown> {
@@ -124,6 +126,7 @@ function dispatch(base: PgJsSql, query: PgJsQuery, original: PgJsQuery["handler"
   base
     .begin(async (tx: PgJsSql) => {
       await setContext(tx, ctx);
+      noteTaggedWrite(ctx.correlationId);
       // Cancelled during BEGIN / set_config: never run it. (Cancelling a
       // not-yet-sent postgres.js query inside a transaction stalls it.)
       if (cancelled) {
@@ -158,6 +161,7 @@ function beginWithContext(base: PgJsSql, args: unknown[]): Promise<unknown> {
   if (typeof fn !== "function" || !ctx) return base.begin(...args);
   const withContext = async (tx: PgJsSql) => {
     await setContext(tx, ctx);
+    noteTaggedWrite(ctx.correlationId);
     const result = fn(tx);
     // postgres.js runs an array of queries returned from the callback.
     return Array.isArray(result) ? Promise.all(result) : result;
@@ -175,14 +179,7 @@ function isQuery(value: unknown): value is PgJsQuery {
   );
 }
 
-const LEADING_NOISE = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/|\()+/;
-const WRITE_VERB = /^(?:insert|update|delete|merge)\b/i;
-const WRITE_WORD = /\b(?:insert|update|delete|merge)\b/i;
-
-/** INSERT / UPDATE / DELETE / MERGE, or a WITH whose body writes. @internal */
+/** INSERT / UPDATE / DELETE / MERGE, or a WITH whose body writes (isWriteSql). @internal */
 export function isWrite(strings: ReadonlyArray<string>): boolean {
-  const text = strings.join(" ");
-  const head = text.replace(LEADING_NOISE, "");
-  if (WRITE_VERB.test(head)) return true;
-  return /^with\b/i.test(head) && WRITE_WORD.test(text);
+  return isWriteSql(strings.join(" "));
 }

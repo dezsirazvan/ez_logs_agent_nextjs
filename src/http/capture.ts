@@ -27,7 +27,7 @@ import { logger } from "../logger.js";
 import { build as buildEvent } from "../event-builder.js";
 import { pushEvent } from "../pipeline/buffer.js";
 import { flushScheduler } from "../pipeline/flush-scheduler.js";
-import { isServerless } from "../pipeline/serverless.js";
+import { isServerless, sendTrouble } from "../pipeline/serverless.js";
 import {
   getCurrentActor,
   maybeExtractSupabaseActor,
@@ -43,7 +43,7 @@ import {
   runWithCorrelation,
   runExcluded,
 } from "../correlation.js";
-import { flushAuditLog } from "../triggers/reader.js";
+import { claimRequestRows } from "../triggers/reader.js";
 import { makeAsyncContextCapture } from "../edge-fallback.js";
 import {
   isAuthActionName,
@@ -572,7 +572,7 @@ export async function onRequestError(error: unknown, request: RequestErrorReques
         timestamp: new Date(),
       }),
     );
-    if (isServerless()) await flushScheduler.flushNow();
+    await flushOnServerless(); // waitUntil, else capped
   } catch (captureError) {
     logger.debug(`onRequestError capture failed: ${describeError(captureError)}`);
   }
@@ -627,7 +627,7 @@ async function emitPageNavigationEvent(input: {
 
     pushEvent(event);
   } catch (error) {
-    logger.error(`page navigation emit failed: ${describeError(error)}`);
+    logger.error(`page navigation emit failed: ${errorName(error)}`);
   }
 }
 
@@ -776,7 +776,7 @@ async function recordPageView(request: Request, path: string, options: PageViewR
       );
     }).finally(endCorrelationScope),
   );
-  if (isServerless()) await flushScheduler.flushNow();
+  await flushOnServerless(); // waitUntil, else capped
 }
 
 /**
@@ -1625,7 +1625,7 @@ async function emitServerActionEvent(input: {
 
     pushEvent(event);
   } catch (error) {
-    logger.error(`server-action capture emit failed: ${describeError(error)}`);
+    logger.error(`server-action capture emit failed: ${errorName(error)}`);
   }
 }
 
@@ -1958,6 +1958,11 @@ async function snapshotRequest(request: Request): Promise<RawRequestSnapshot | n
   // Non-idempotent methods: peek at the body. We MUST clone because
   // reading body consumes the stream and the user's handler will need
   // it. clone() is cheap on Next.js Request (Node + Edge runtime).
+  // A body past MAX_REQUEST_BODY_BYTES (an upload, a bulk import) is not
+  // read at all: its fields are not business context worth its memory.
+  if (Number(request.headers?.get?.("content-length") ?? 0) > MAX_REQUEST_BODY_BYTES) {
+    return { method, url, userAgent, remoteIp, contentType, rawParams, graphqlBody, serverActionId };
+  }
   const cloned = safeClone(request);
   if (!cloned) {
     return { method, url, userAgent, remoteIp, contentType, rawParams, graphqlBody, serverActionId };
@@ -1967,14 +1972,14 @@ async function snapshotRequest(request: Request): Promise<RawRequestSnapshot | n
 
   try {
     if (contentType?.includes("application/json")) {
-      const text = await cloned.text();
+      const text = await readTextCapped(cloned, MAX_REQUEST_BODY_BYTES);
       const parsed = text ? safeJsonParse(text) : null;
       if (isGraphql) graphqlBody = parsed;
       else rawParams = parsed;
     } else if (contentType?.includes("application/x-www-form-urlencoded")) {
       // Parse form-urlencoded as text to avoid the WHATWG formData()
       // surface, which is brittle across Edge runtimes.
-      const text = await cloned.text();
+      const text = await readTextCapped(cloned, MAX_REQUEST_BODY_BYTES);
       if (text) {
         const params = new URLSearchParams(text);
         const obj: Record<string, unknown> = {};
@@ -2413,7 +2418,7 @@ async function emitEvent(input: EmitInput): Promise<void> {
     // surrounding request — without it we'd be blind.
     const cid = currentCorrelation();
     const cidLabel = cid ? ` (correlation_id=${cid})` : "";
-    logger.error(`http capture emit failed${cidLabel}: ${describeError(error)}`);
+    logger.error(`http capture emit failed${cidLabel}: ${errorName(error)}`);
   }
 }
 
@@ -2532,6 +2537,7 @@ async function offTheResponse(
   } catch (e) {
     logger.debug(`waitUntil unavailable, recording inline: ${describeError(e)}`);
   }
+  if (sendTrouble()) return; // EZLogs failing: never hold the response for it
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     done,
@@ -2563,6 +2569,10 @@ async function flushOnServerless(): Promise<void> {
     }
   } catch (e) {
     logger.debug(`waitUntil unavailable, flushing inline: ${describeError(e)}`);
+  }
+  if (sendTrouble()) {
+    void flushScheduler.flushNow().catch(() => undefined); // best effort, never waited for
+    return;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -2614,12 +2624,11 @@ async function flushTriggerAuditLog(): Promise<void> {
   const reader = configuration().databaseReader;
   if (!reader) return;
   // Reading the rows is a database round trip: keep it off the
-  // response. The work starts here, inside the request's async context
-  // (correlation, actor, dedup scope), and is not awaited. Event order
-  // doesn't matter: the server groups by correlation id.
-  const work = flushAuditLog(reader).catch((e) =>
-    logger.debug(`trigger audit flush failed: ${describeError(e)}`),
-  );
+  // response. Only a request that made a tagged write queues a claim,
+  // and one query claims for many requests (claimRequestRows); never
+  // awaited here. Event order doesn't matter: the server groups by
+  // correlation id.
+  const work = claimRequestRows(reader);
   if (!isServerless()) return;
   // Serverless: the process may freeze after the response. Keep it alive
   // until the rows are read and sent; without waitUntil, wait inline.
@@ -2628,7 +2637,9 @@ async function flushTriggerAuditLog(): Promise<void> {
     waitUntil(work.then(() => flushScheduler.flushNow()));
     return;
   }
-  // No waitUntil: wait, but never longer than the serverless send cap.
+  // No waitUntil: wait, but never longer than the serverless send cap (and not at all while
+  // EZLogs is failing).
+  if (sendTrouble()) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     work,
@@ -2697,6 +2708,47 @@ function extractRemoteIp(headers: { get(name: string): string | null }): string 
   const xff = headers.get("x-forwarded-for");
   if (xff) return xff.split(",")[0]?.trim() ?? null;
   return headers.get("x-real-ip") ?? null;
+}
+
+/** Largest request body read for its fields (JSON or form). */
+const MAX_REQUEST_BODY_BYTES = 64 * 1024;
+/** Largest GraphQL response read for its errors (the Rails agent's MAX_GRAPHQL_RESPONSE_SIZE). */
+const MAX_GRAPHQL_RESPONSE_BYTES = 32 * 1024;
+
+/**
+ * A body's text, or null past `maxBytes` (then the rest is never read: the
+ * read is cancelled, so a large or endless stream costs no memory). Reads a
+ * clone; the app's own copy is untouched. Never throws.
+ */
+async function readTextCapped(source: Request | Response, maxBytes: number): Promise<string | null> {
+  try {
+    const body = source.body;
+    if (!body) return "";
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        // Never awaited: cancelling one branch of a cloned (tee'd) body settles
+        // only once the app's branch is cancelled too, which may be never.
+        reader.cancel().catch(() => undefined);
+        return null;
+      }
+      chunks.push(value);
+    }
+    const all = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      all.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(all);
+  } catch {
+    return null;
+  }
 }
 
 function safeClone(request: Request): Request | null {
@@ -2780,8 +2832,8 @@ async function authReturnRedirectError(request: Request, response: Response, url
     if (!isAuthPath(url.pathname)) return null;
     if (!/^application\/json\s*(;|$)/i.test(response.headers.get("content-type") ?? "")) return null;
     if (Number(response.headers.get("content-length") ?? 0) > MAX_ERROR_BODY_LENGTH) return null;
-    const text = await response.clone().text();
-    if (!text || text.length > MAX_ERROR_BODY_LENGTH) return null;
+    const text = await readTextCapped(response.clone(), MAX_ERROR_BODY_LENGTH);
+    if (!text) return null;
     const body = safeJsonParse(text) as { url?: unknown } | null;
     return body && typeof body.url === "string" ? redirectErrorReason(body.url, url.host) : null;
   } catch {
@@ -2802,8 +2854,8 @@ async function readResponseErrorMessage(response: Response, trpcRoute = false): 
     // tRPC answers some errors (a mixed query/mutation batch) as text/plain.
     if (!trpcRoute && !(response.headers.get("content-type") ?? "").includes("json")) return null;
     if (Number(response.headers.get("content-length") ?? 0) > MAX_ERROR_BODY_LENGTH) return null;
-    const text = await response.clone().text();
-    if (!text || text.length > MAX_ERROR_BODY_LENGTH) return null;
+    const text = await readTextCapped(response.clone(), MAX_ERROR_BODY_LENGTH);
+    if (!text) return null;
     const parsed = safeJsonParse(text);
     const trpc = trpcErrorMessage(parsed, configuration().excludedGraphqlVariableKeys);
     if (trpc) return trpc;
@@ -2828,14 +2880,25 @@ async function readResponseErrorMessage(response: Response, trpcRoute = false): 
 
 async function readGraphqlErrors(response: Response): Promise<string | null> {
   try {
-    const cloned = response.clone();
-    const text = await cloned.text();
+    // Only a plain JSON answer: a subscription (text/event-stream) or an incremental
+    // @defer / @stream answer (multipart/mixed) must reach the client untouched and
+    // without waiting for us.
+    const type = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (!/^application\/(graphql-response\+)?json\b/.test(type)) return null;
+    if (Number(response.headers.get("content-length") ?? 0) > MAX_GRAPHQL_RESPONSE_BYTES) return null;
+    const text = await readTextCapped(response.clone(), MAX_GRAPHQL_RESPONSE_BYTES);
     if (!text) return null;
     const parsed = safeJsonParse(text);
     return extractGraphqlErrorsFromBody(parsed);
   } catch {
     return null;
   }
+}
+
+// A warning or an error a person may read in the app's logs: the error's kind only, never its
+// message (one built from the app's data, a JSON parser's quote of the body). Debug lines keep it.
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
 }
 
 function describeError(error: unknown): string {

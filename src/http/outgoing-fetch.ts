@@ -25,6 +25,7 @@ import { logger } from "../logger.js";
 import { channelsRecordCalls, correlationForCall, now, recordCall, signOutWatch } from "./outbound-capture.js";
 import { loadNodeBuiltin } from "../node-builtin.js";
 import { isOwnHost } from "./own-hosts.js";
+import { noteTaggedWrite } from "../triggers/reader.js";
 
 const HEADER = "x-correlation-id";
 
@@ -49,7 +50,10 @@ export function patchGlobalFetch(): void {
     try {
       // Never the agent's own POST to EZLogs: on serverless its flush runs inside the request.
       // Only to the app's own services, never a third party's API (own-hosts.ts).
-      if (!toEzlogsServer(input) && isOwnHost(hostOf(urlOf(input)))) enriched = injectHeader(input, init, id);
+      if (!toEzlogsServer(input) && isOwnHost(hostOf(urlOf(input)))) {
+        enriched = injectHeader(input, init, id);
+        if (leavesRows(input, init)) noteTaggedWrite(id);
+      }
     } catch (error) {
       // Never break a host fetch call — log and pass through unchanged.
       logger.debug(`outgoing-fetch injection failed: ${describeError(error)}`);
@@ -175,6 +179,24 @@ function injectHeader(
     input,
     init: { ...init, headers },
   };
+}
+
+/**
+ * A call that can leave rows tagged with this request's id in the database: a supabase-js
+ * write (PostgREST: any method but GET / HEAD), a database function (`/rest/v1/rpc/`, any
+ * method), or an Edge Function the header follows. The request then claims them at its end.
+ */
+function leavesRows(input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]): boolean {
+  let path: string;
+  try {
+    path = new URL(urlOf(input)).pathname;
+  } catch {
+    return false;
+  }
+  if (path.startsWith("/rest/v1/rpc/") || path.startsWith("/functions/v1/")) return true;
+  if (!path.startsWith("/rest/v1/")) return false;
+  const method = methodOf(input, init);
+  return method !== "GET" && method !== "HEAD";
 }
 
 // ---------------------------------------------------------------- Edge measuring and self-skip

@@ -58,6 +58,39 @@ function safeWrite(level: LogLevel, message: string): void {
   }
 }
 
+// A warning or an error repeated (EZLogs unreachable, a revoked key, one bad row in a
+// long loop) is written once a minute with how many like it were left out, never once
+// each: the app's logs must never fill with ours. Messages alike once their numbers are
+// ignored. Pinned to globalThis like the level (one budget for all bundle copies).
+const THROTTLE_KEY = Symbol.for("ezlogs-nextjs:log-throttle");
+const THROTTLE_MS = 60_000;
+const THROTTLE_KEYS = 200;
+
+function throttledWrite(level: LogLevel, message: string): void {
+  try {
+    const g = globalThis as unknown as Record<symbol, Map<string, { at: number; left: number }> | undefined>;
+    const seen = (g[THROTTLE_KEY] ??= new Map());
+    const key = `${level}:${String(message).replace(/\d+/g, "#").slice(0, 160)}`;
+    const now = Date.now();
+    const entry = seen.get(key);
+    if (entry && now - entry.at < THROTTLE_MS) {
+      entry.left++;
+      return;
+    }
+    if (seen.size >= THROTTLE_KEYS) seen.clear();
+    seen.set(key, { at: now, left: 0 });
+    const left = entry?.left ?? 0;
+    safeWrite(level, left > 0 ? `${message} (and ${left} more like this in the last minute)` : message);
+  } catch {
+    // logging never breaks the app
+  }
+}
+
+/** @internal test-only */
+export function _resetLogThrottleForTests(): void {
+  (globalThis as unknown as Record<symbol, Map<string, unknown> | undefined>)[THROTTLE_KEY]?.clear();
+}
+
 export const logger = {
   debug: (message: string) => safeWrite("debug", message),
   info: (message: string) => safeWrite("info", message),
@@ -70,6 +103,6 @@ export const logger = {
       // logging must never crash
     }
   },
-  warn: (message: string) => safeWrite("warn", message),
-  error: (message: string) => safeWrite("error", message),
+  warn: (message: string) => throttledWrite("warn", message),
+  error: (message: string) => throttledWrite("error", message),
 };

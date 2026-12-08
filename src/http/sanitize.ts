@@ -348,10 +348,13 @@ export function maskSecretCallArgs(args: unknown[]): unknown[] {
 }
 
 /** A key masked like a value; two keys masked alike both stay ("[FILTERED]", "[FILTERED] 2"). */
-export function uniqueKey(taken: Record<string, unknown>, key: string): string {
+// `counts` (one Map per object being built) remembers the last number used per key, so many keys
+// masked alike cost linear time, never a rescan from 2 for each (attacker-shaped bodies).
+export function uniqueKey(taken: Record<string, unknown>, key: string, counts?: Map<string, number>): string {
   if (!Object.hasOwn(taken, key)) return key;
-  let n = 2;
+  let n = counts ? (counts.get(key) ?? 1) + 1 : 2;
   while (Object.hasOwn(taken, `${key} ${n}`)) n += 1;
+  counts?.set(key, n);
   return `${key} ${n}`;
 }
 

@@ -408,8 +408,29 @@ export async function runInstall(
     // execs = separate transactions, so attaching a trigger locks only
     // that one table, briefly — never every tracked table at once.
     await options.exec(installSql);
+    // A table busy with a long transaction: the attach waits at most the
+    // connection's lock_timeout (1 s from the CLI), then is retried twice;
+    // still busy, it is reported and the others go on (re-running finishes it).
+    const busy: string[] = [];
     for (const table of tablesToTrack) {
-      await options.exec(buildTrackingSql([table], "postgres"));
+      let attached = false;
+      for (let attempt = 0; attempt < 3 && !attached; attempt++) {
+        try {
+          await options.exec(buildTrackingSql([table], "postgres"));
+          attached = true;
+        } catch (error) {
+          if ((error as { code?: unknown })?.code !== "55P03") throw error; // lock_not_available only
+          await new Promise((r) => setTimeout(r, 500));
+        }
+      }
+      if (!attached) busy.push(table);
+    }
+    if (busy.length > 0) {
+      out(
+        `[ezlogs] ${busy.length} table(s) were busy and are not tracked yet: ${busy.join(", ")}. ` +
+          "Run install-triggers again when they are quieter.",
+      );
+      tablesToTrack.splice(0, tablesToTrack.length, ...tablesToTrack.filter((t) => !busy.includes(t)));
     }
     if (tablesToTrack.length === 0) {
       out(

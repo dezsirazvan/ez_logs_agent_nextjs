@@ -3,6 +3,76 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.31] — 2026-12-07
+
+Safe in any app, of any size: a load test and a full audit of the agent (docs/audits/agent_safety_2026-12.md
+in the EZLogs repository). **After upgrading, run `npx ezlogs-nextjs install-triggers` again** (idempotent):
+the database part changed. Until you do, database changes are still recorded but not linked to the
+request that made them, and the agent says so once at startup.
+
+### Fixed
+- **More tables of people keep their names at home.** `install-triggers` sends once the names of rows
+  other tables point at, leaving out tables named like people or the accounts they belong to. That list
+  now also has the roles a person plays (recipients, invitees, inviters, senders, approvers, reviewers,
+  requesters, actors) and parents, the same list as the Supabase install and the EZLogs server.
+- **Memory no longer grows under load.** With the database path on, each request read its rows back with
+  its own query on the agent's 4-connection pool, even a request that wrote nothing; under steady traffic
+  those queries queued without limit and held every request in memory (about 2 GB in three minutes in a
+  load test; "JavaScript heap out of memory" within 15 seconds on a 256 MB heap). Now only a request that
+  wrote asks for its rows, one query serves many requests (at most 1,000 rows each, bounded in count and
+  time, outside any request), and the same load holds steady at about 270 MB.
+- **No transaction of ours around your writes.** The `pg` patch used to wrap each statement in a
+  transaction of its own (BEGIN, set_config, COMMIT: up to four extra round trips, also on reads) and to
+  track your transactions by their SQL, which a `ROLLBACK TO SAVEPOINT` could mislead into committing your
+  open transaction early. Now it only appends a comment to the statement
+  (`/*ezlogs:<id>:<token>*/`), which the trigger reads once per statement: no extra round trip, your
+  transactions and savepoints untouched, writes made by a function (`select my_fn()`) linked too (through
+  the sweep, about 5 minutes later, when the function is called from a `SELECT`), and a write of one request
+  inside another's transaction on a shared client linked to its own request. The token is random: no
+  person's id is in your statements, your database logs or APM spans; only the agent maps it back.
+  Left unlinked, as before (recorded as their own action): named prepared statements, cursors and streams,
+  `EXECUTE` of a statement prepared in SQL, and an incoming `x-correlation-id` not in the agent's format.
+- **The trigger never slows your database.** It no longer takes a subtransaction id per row (more than 64 in
+  one transaction slow every session of a Postgres database); a transaction's first 10,000 rows are recorded
+  one by one and the rest as one bulk change with its exact count. While `ezlogs_audit_log` is locked
+  (VACUUM FULL, an index build) a row is skipped instead of making your write wait (or fail, under a
+  `lock_timeout`), with one warning per transaction; autovacuum never truncates the table (that would
+  hold its lock).
+- **A database restart never stops your app.** The agent's own pool had no `error` listener, so an idle
+  connection's error (a restart, a failover) was an uncaught exception.
+- **Nothing of ours can fail your app**: `ezlogs.init()` never throws; tagging never fails a query.
+- **Bounded everywhere**: request bodies read up to 64 KB, GraphQL answers up to 32 KB (and only JSON ones,
+  so a subscription stream is never held), error bodies up to 16 KB; `ezlogs_audit_log` never holds more than
+  500,000 waiting rows and is swept in batches; Drizzle holds at most 1,000 writes of a transaction one by
+  one (the rest counted); the Supabase sign-in lookup waits at most 1.5 s.
+- **Serverless**: while EZLogs is failing, a request never waits for a send; every send site is capped.
+- **The build never breaks on a commented-out handler** (`// export async function GET` above the real one),
+  and a quote or backtick inside a regex literal (`/'/g`) above the handler no longer hides it from capture.
+- **`install-triggers`** waits at most 1 s on a busy table, retries it, and tracks the others.
+- **Logs**: a repeated warning or error is written once a minute with a count (about 97,000 lines a minute
+  while EZLogs was unreachable, before).
+- **Hosts**: on self-hosted apps the hosts that get `x-correlation-id` come only from your settings
+  (`VERCEL_URL`, `APP_URL`, …, `correlationHosts`), never from a request's Host header.
+- **Any value, any size**: a BigInt column no longer makes `JSON.stringify` throw and lose a whole post (sent
+  as text, as NaN and Infinity are); an event that can't be encoded is dropped alone; objects of a class (a
+  client, a Buffer) are never serialized as they are; at most 500 keys per object, and thousands of keys
+  masked alike cost linear time.
+- Capture warnings never carry an error's message (it can quote your data).
+
+- **Prisma on a driver adapter** (`@prisma/adapter-pg`, every Prisma 7 client): writes no longer run inside a
+  transaction of ours. The extension sees that the client's statements go through the patched `pg` (which
+  tags them) after its first write, and stops wrapping them (three round trips fewer per write). Prisma's
+  own engine (no adapter) keeps the transaction it needs.
+- **supabase-js writes** (and database functions, Edge Functions) made inside a request are claimed with
+  that request, like `pg` writes.
+- **Serverless**: rows the sweep took from `ezlogs_audit_log` are sent before the function freezes (the
+  sweep is part of what `waitUntil` and the send wait for, bounded).
+
+### Changed
+- Jobs (BullMQ, Inngest, Supabase queues) claim their rows through the same batched claim as requests.
+- A request's rows are claimed by the request or job scope that wrote them; scopes sharing an id are
+  never mixed.
+
 ## [0.4.30] — 2026-12-07
 
 ### Changed

@@ -523,25 +523,42 @@ value, or a value that is a relative link, loses its query and fragment.
 
 ## Safety guarantees
 
-The agent is designed to be **invisible** to your application.
+The agent is designed to be **invisible** to your application, whatever its size. Measured and audited
+(load test and full audit, December 2026).
 
-- **Never throws** into the host — every public surface wraps its work
-  in `try/catch`.
-- **Doesn't hold up responses** — on a long-running server, events are
-  sent by a background flush scheduler, never on the request path. On
-  serverless hosts (Vercel, AWS Lambda, Netlify, Cloudflare Pages) the
-  function can freeze once the response is sent, so each request's
-  events are sent as it finishes: through the platform's `waitUntil`
-  when there is one (Vercel, and Next.js runtimes that provide it), after the response; without
-  it, the request waits at most 2 seconds, and events not sent by then
-  are best-effort (sent only if the function stays warm).
-- **Build-safe** — the build-time loader wraps every transform in
-  try/catch and returns source unchanged on any error, so a regression
-  in the loader can't break `next build`.
-- **Bounded** — buffer drops oldest events when full (default 10k).
-- **Read-only by design** — the agent never writes back into your app.
-  No webhooks, no quotas enforced from EZLogs settings, no MCP
-  write-tools.
+- **Never throws** into your app: every public surface catches its own errors, `ezlogs.init()` included;
+  the build-time loader returns your source unchanged on any error.
+- **Doesn't hold up responses**: on a long-running server, events are sent by a background timer, never
+  on the request path. On serverless hosts (Vercel, AWS Lambda, Netlify, Cloudflare Pages) each request's
+  events are sent as it finishes: through the platform's `waitUntil` when there is one; without it, the
+  request waits at most 2 seconds, and not at all for a minute after a failed send (EZLogs down).
+- **Never changes your database work**: the `pg` patch appends a comment to each statement sent inside a
+  request (`/*ezlogs:<id>:<token>*/`, read by the audit trigger; the token is random and only the agent
+  maps it to the person, so no person's id reaches your database logs or APM spans). It opens no
+  transaction, adds no round trip, and leaves your transactions and savepoints as you wrote them. The
+  audit trigger takes no subtransaction id; its own errors are caught (the row is skipped, your write goes
+  on), and while `ezlogs_audit_log` is locked (VACUUM FULL, an index build) it skips the row instead of
+  waiting. Its one insert can fail only where your own write would (a full disk). A transaction's first
+  10,000 rows are recorded one by one, the rest as one bulk change with its count.
+- **Bounded**: the event buffer (10,000, oldest dropped first), bodies read (64 KB requests, 32 KB GraphQL
+  answers, 16 KB error bodies), rows claimed per query (1,000), rows waiting in `ezlogs_audit_log`
+  (500,000), the agent's own database connections (4; 1 on serverless), log lines (a repeated warning once a
+  minute).
+- **Read-only by design**: the agent never writes back into your app. No webhooks, no quotas enforced from
+  EZLogs settings, no MCP write-tools.
+
+What it adds to your app, so nothing surprises you:
+
+- `x-correlation-id` on outgoing calls to your own services only (internal network, your configured hosts,
+  your Supabase project and Upstash Redis, `correlationHosts`): never a third party.
+- `x-ezlogs-correlation-id` on responses of wrapped middleware, and `server-timing: ezlogs-view` on page
+  loads when a project token is set.
+- Two keys in a job's payload, `ezlogs_correlation_id` and `ezlogs_actor` (BullMQ `job.data`, Inngest event
+  `data`, Trigger.dev payloads), so a job joins the request that queued it. A worker the agent wraps never
+  sees them; a consumer it doesn't wrap does (a strict schema on `job.data` should allow them).
+- The database objects `install-triggers` creates: `public.ezlogs_audit_log`, its functions, and two triggers
+  per tracked table (`ezlogs_audit`, `ezlogs_audit_bulk`). `SELECT ezlogs_untrack('table')` removes a
+  table's triggers.
 
 Your application's reliability is more important than capturing every
 event. EZLogs is best-effort, not guaranteed delivery.
@@ -646,12 +663,21 @@ event. EZLogs is best-effort, not guaranteed delivery.
   and Upstash Redis, and the hosts in `correlationHosts`
   (`["api.example.com", "*.example.com"]`). Never to a third party
   (Stripe, OpenAI, AWS). `patchGlobalFetch: false` turns it off.
-- **A DB change's actor is the one its writer stored.** The agent sets
-  the actor id next to the correlation id on tagged writes (`pg`,
-  postgres.js, Prisma), so a row keeps its writer's actor even when
+- **A DB change's actor is the one its writer stored.** The agent
+  stores the actor next to the correlation id on tagged writes (`pg`:
+  an opaque token only this process maps back; postgres.js, Prisma: the
+  id, as a query parameter), so a row keeps its writer's actor even when
   another scope with the same correlation id sends it. supabase-js
   writes store no actor: they join their request, and the request's
-  own event carries the actor.
+  own event carries the actor. A `pg` row sent by the sweep after a
+  restart (or by another serverless instance) keeps its request's id
+  and has no actor: unknown, never wrong.
+- **What stays unlinked** (still recorded, as its own action, never on
+  another request): `pg` named prepared statements (`{ name, text }`),
+  cursors and streams, `EXECUTE` of a statement prepared in SQL, and an
+  incoming `x-correlation-id` not in the agent's own format. A write
+  made by a database function called from a `SELECT` joins its request
+  through the sweep, about 5 minutes later.
 - **Work that outlives a request.** Async work started inside a
   request (`after()`, `waitUntil`, an un-awaited write) keeps its
   correlation id and actor for 60 seconds after the request's events

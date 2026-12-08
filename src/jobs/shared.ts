@@ -31,7 +31,7 @@ import {
 import { configuration } from "../configuration.js";
 import { sanitizeArgs } from "../http/sanitize.js";
 import { describeEventError } from "../http/source-data.js";
-import { flushAuditLog } from "../triggers/reader.js";
+import { claimRequestRows } from "../triggers/reader.js";
 import {
   getCurrentActor,
   maybeExtractSupabaseActor,
@@ -267,22 +267,18 @@ export async function runJobWithCapture<T>(
   return runWithCorrelation(correlationId, () => runWithActorScope(scoped, meta.actor ?? null), { jobRun: true });
 }
 
-// Clock skew allowance between the app and the database when matching
-// audit rows (`captured_at`, database clock) to a job's start (app clock).
-const JOB_FLUSH_SKEW_MS = 500;
-
 /**
- * Emit the trigger audit rows the job body wrote (tagged with the job's
- * correlation id because the body ran inside its scope). Only rows
- * written since the job started: the enqueuing request (same
- * correlation id) emits its own rows, so they are neither taken from it
- * nor sent twice when the reader can't DELETE. Never throws.
+ * Emit the trigger audit rows the job body wrote, through the same batched
+ * claim as requests (claimRequestRows): only when the job made a tagged write,
+ * one query for many jobs and requests, bounded in rows and time, never inside
+ * the job's own database work. Each row keeps the actor that wrote it, so rows
+ * of the enqueuing request (same correlation id) claimed here are still the
+ * request's. Waits for its claim (bounded), so a serverless job's rows are sent
+ * before it ends. Never throws.
  */
 export async function flushJobAuditLog(startedAt: Date): Promise<void> {
   try {
-    await flushAuditLog(configuration().databaseReader, {
-      since: new Date(startedAt.getTime() - JOB_FLUSH_SKEW_MS),
-    });
+    await claimRequestRows(configuration().databaseReader, { since: startedAt });
   } catch (error) {
     logger.debug(`job audit flush failed: ${describeError(error)}`);
   }

@@ -31,6 +31,31 @@ function isOrphanDbEvent(event: Event): boolean {
   return (e.source_type === "database_callback" || e.source_type === "bulk_database") && !e.correlation_id;
 }
 
+// One line a minute while events are dropped, never one per event: a full
+// buffer means EZLogs is unreachable or slow, and the app's logs must not
+// fill with our warnings meanwhile.
+const DROP_WARN_INTERVAL_MS = 60_000;
+let droppedSinceWarn = 0;
+let lastDropWarnAt = 0;
+
+function noteDropped(max: number): void {
+  droppedSinceWarn++;
+  const now = Date.now();
+  if (now - lastDropWarnAt < DROP_WARN_INTERVAL_MS) return;
+  logger.warn(
+    `Buffer full (${max}): dropped the ${droppedSinceWarn} oldest event${droppedSinceWarn === 1 ? "" : "s"}` +
+      (lastDropWarnAt === 0 ? "" : " in the last minute"),
+  );
+  lastDropWarnAt = now;
+  droppedSinceWarn = 0;
+}
+
+/** Test-only. */
+export function _resetDropWarningsForTests(): void {
+  droppedSinceWarn = 0;
+  lastDropWarnAt = 0;
+}
+
 export function pushEvent(event: Event): void {
   try {
     // Inside an excluded request only orphan DB events are dropped (no correlation
@@ -46,7 +71,7 @@ export function pushEvent(event: Event): void {
     const max = maxSize();
     if (queue.length >= max) {
       queue.shift();
-      logger.warn(`Buffer full (${max}), dropped oldest event`);
+      noteDropped(max);
     }
     queue.push(event);
   } catch (error) {

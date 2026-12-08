@@ -57,6 +57,23 @@ CREATE TABLE IF NOT EXISTS public.ezlogs_audit_log (
   captured_at     timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- Autovacuum never truncates the table's empty tail: truncating holds an
+-- ACCESS EXCLUSIVE lock that only a queued waiter makes it give up, and the
+-- trigger takes its lock without waiting (so it never queues): a drained
+-- table would skip captures for the whole truncate. Postgres 12+; set once
+-- (SHARE UPDATE EXCLUSIVE, never blocks writes).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_class
+                  WHERE oid = 'public.ezlogs_audit_log'::regclass
+                    AND 'vacuum_truncate=false' = ANY (COALESCE(reloptions, '{}'))) THEN
+    ALTER TABLE public.ezlogs_audit_log SET (vacuum_truncate = false);
+  END IF;
+EXCEPTION WHEN others THEN
+  NULL; -- before Postgres 12: no such option
+END;
+$$;
+
 COMMENT ON TABLE public.ezlogs_audit_log IS
   'ezlogs:0.2 — EZLogs audit log. Rows are deleted once sent. Do not edit this comment (upgrade marker).';
 
@@ -114,10 +131,48 @@ AS $$
     '{}'::jsonb) END
 $$;
 
+-- The tag the agent's patched `pg` appends to each statement it sends
+-- inside a request: a comment at the very end of the statement's text,
+-- `/*ezlogs:<correlation id>:<scope token>*/` (the token, `ezt_` and 16 hex,
+-- is opaque: the agent alone maps it back to the person, so no person's id
+-- is ever in the statement's text, its logs or an APM span). Read from
+-- current_query() (the client's top-level statement, also for writes a
+-- function makes), never set on the session: the agent opens no
+-- transaction and costs no round trip. Only the end of the text counts,
+-- and only the agent's own formats: an app's data (a string literal) never
+-- ends a statement after the agent's comment.
+-- Read once per statement (remembered for its statement_timestamp in a
+-- transaction-local setting): current_query() copies the whole statement,
+-- so reading it per row would cost a long multi-row INSERT its length once
+-- per row. {correlation, token} or NULL.
+CREATE OR REPLACE FUNCTION public.ezlogs_statement_tag() RETURNS text[]
+  LANGUAGE plpgsql VOLATILE
+  SET search_path = public, pg_temp
+AS $$
+DECLARE
+  at     text := statement_timestamp()::text;
+  cached text;
+  m      text[];
+BEGIN
+  IF current_setting('ezlogs.tag_at', true) IS NOT DISTINCT FROM at THEN
+    cached := current_setting('ezlogs.tag', true);
+    RETURN CASE WHEN cached IS NULL OR cached = '' THEN NULL
+                ELSE ARRAY[split_part(cached, '|', 1), NULLIF(split_part(cached, '|', 2), '')] END;
+  END IF;
+  m := regexp_match(right(current_query(), 200),
+                    '/\*ezlogs:(ezl_[0-9]{1,16}_[0-9a-f]{8}):((?:ezt_[0-9a-f]{16})?)\*/\s*;?\s*$');
+  PERFORM set_config('ezlogs.tag_at', at, true);
+  PERFORM set_config('ezlogs.tag', CASE WHEN m IS NULL THEN '' ELSE m[1] || '|' || m[2] END, true);
+  RETURN CASE WHEN m IS NULL THEN NULL ELSE ARRAY[m[1], NULLIF(m[2], '')] END;
+END;
+$$;
+
 -- Correlation id for the current statement:
---   1. `ezlogs.correlation_id` GUC — set by the agent's patched `pg`
---      client / withDatabaseContext (direct connections).
---   2. PostgREST's `request.headers` GUC — supabase-js requests carry
+--   1. `ezlogs.correlation_id` GUC — set by the agent's Prisma extension,
+--      postgres.js wrapper or withDatabaseContext, inside a transaction.
+--   2. The statement's own tag (ezlogs_statement_tag) — the agent's
+--      patched `pg`.
+--   3. PostgREST's `request.headers` GUC — supabase-js requests carry
 --      the agent's `x-correlation-id` header (injected into every
 --      outgoing fetch made inside a captured request). Only the
 --      agent's own id format is accepted, so arbitrary client headers
@@ -125,7 +180,7 @@ $$;
 -- Returns NULL when neither is present: the agent then reports the
 -- row as its own action instead of guessing which request made it.
 CREATE OR REPLACE FUNCTION public.ezlogs_request_correlation_id() RETURNS text
-  LANGUAGE plpgsql STABLE
+  LANGUAGE plpgsql VOLATILE  -- reads the statement tag, which remembers itself per statement
   SET search_path = public, pg_temp
 AS $$
 DECLARE
@@ -135,6 +190,10 @@ DECLARE
 BEGIN
   -- NULLIF: once a session has read a custom GUC, unset reads return ''.
   cid := NULLIF(current_setting('ezlogs.correlation_id', true), '');
+  IF cid IS NOT NULL THEN
+    RETURN cid;
+  END IF;
+  cid := (public.ezlogs_statement_tag())[1];
   IF cid IS NOT NULL THEN
     RETURN cid;
   END IF;
@@ -183,68 +242,125 @@ DECLARE
   new_raw           jsonb;
   old_json          jsonb;
   new_json          jsonb;
+  actor_value       text;
+  correlation_value text;
+  recorded          bigint;
+  over_key          text;
 BEGIN
-  -- The PK column name is passed as a per-trigger argument by
-  -- ezlogs_track(). Defaults to 'id' when missing (older installs)
-  -- or empty (composite-PK tables — those legitimately have no
-  -- single resource id). Per-table hooked at attach time, not
-  -- looked up here, so this is a constant-time read.
-  pk_column_name := COALESCE(NULLIF(TG_ARGV[0], ''), 'id');
+  -- HARD CONTRACT: this trigger never breaks the customer's write, and never
+  -- costs the database a subtransaction id. All the work that could raise
+  -- (serializing rows, reading settings and tags) runs in the inner block,
+  -- which writes nothing: a subtransaction that writes takes an id, and more
+  -- than 64 in one transaction slow every session of the database
+  -- (subtransaction cache overflow). The one write, a plain insert into a
+  -- table with no constraint but its own key whose write lock the inner block
+  -- already holds, is outside it: it can only fail where the customer's own
+  -- write fails too (disk full, out of memory).
+  BEGIN
+    -- At most ROW_BUDGET rows recorded one by one per transaction: past it a
+    -- bulk change (a backfill, an UPDATE of a million rows) is counted in a
+    -- transaction-local setting, and the statement trigger
+    -- (ezlogs_audit_overflow) records it as one change with its count.
+    recorded := COALESCE(NULLIF(current_setting('ezlogs.tx_rows', true), '')::bigint, 0);
+    -- Only where the statement trigger that records the count exists (6th
+    -- argument 'bulk'; not a partition written directly, nor a table attached
+    -- by an older version and not re-attached yet): elsewhere every row is
+    -- recorded, as before.
+    IF recorded >= 10000 AND TG_NARGS >= 6 AND TG_ARGV[5] = 'bulk' THEN
+      over_key := 'ezlogs.over_' || md5(COALESCE(NULLIF(TG_ARGV[4], ''), TG_TABLE_NAME) || TG_OP);
+      PERFORM set_config(over_key, (COALESCE(NULLIF(current_setting(over_key, true), '')::bigint, 0) + 1)::text, true);
+      RETURN COALESCE(NEW, OLD);
+    END IF;
 
-  -- Serialize each row once; everything below reads these.
-  IF TG_OP <> 'INSERT' THEN
-    old_raw := to_jsonb(OLD);
-  END IF;
-  IF TG_OP <> 'DELETE' THEN
-    new_raw := to_jsonb(NEW);
-  END IF;
+    -- Take the audit table's write lock here, without waiting: while it is
+    -- locked (VACUUM FULL, an index build, an upgrade) the row is skipped,
+    -- never the app's write made to wait or fail (an app's lock_timeout).
+    -- Taking a lock assigns no transaction id; once held, it costs nothing.
+    LOCK TABLE public.ezlogs_audit_log IN ROW EXCLUSIVE MODE NOWAIT;
 
-  -- Sensitive columns are dropped HERE, so they are never stored in
-  -- ezlogs_audit_log (not only filtered later by the agent).
-  -- Fast path: ezlogs_track() precomputed the table's sensitive column
-  -- names (TG_ARGV[1]), its full column-name set in jsonb key order
-  -- (TG_ARGV[2]) and the pattern version (TG_ARGV[3]); removing a fixed
-  -- key list costs a few µs. If the column NAMES changed since then
-  -- (add / drop / rename), the patterns changed, or the trigger predates
-  -- 0.2.0, fall back to checking every key by name (~60µs per row image).
-  IF TG_NARGS >= 4
-     AND TG_ARGV[3] = public.ezlogs_patterns_version()
-     AND ARRAY(SELECT jsonb_object_keys(COALESCE(new_raw, old_raw))) = TG_ARGV[2]::text[] THEN
-    old_json := old_raw - TG_ARGV[1]::text[];
-    new_json := new_raw - TG_ARGV[1]::text[];
-    fast_path := true;
-  ELSE
-    old_json := public.ezlogs_strip_sensitive(old_raw);
-    new_json := public.ezlogs_strip_sensitive(new_raw);
-  END IF;
+    -- The PK column name is passed as a per-trigger argument by
+    -- ezlogs_track(). Defaults to 'id' when missing (older installs)
+    -- or empty (composite-PK tables — those legitimately have no
+    -- single resource id). Per-table hooked at attach time, not
+    -- looked up here, so this is a constant-time read.
+    pk_column_name := COALESCE(NULLIF(TG_ARGV[0], ''), 'id');
 
-  -- Prefer NEW's PK value when present (INSERT/UPDATE), fall back to
-  -- OLD's (DELETE). Read from the STRIPPED rows, so a PK named like a
-  -- secret (a `token` table keyed by the token) yields NULL, not the
-  -- secret. `->>X` returns NULL when X doesn't exist or is NULL.
-  resource_id_value := COALESCE(new_json->>pk_column_name, old_json->>pk_column_name);
-  -- A password hash that changed is kept as a fact only: two fixed markers, never anything read
-  -- from the hash. The agent sends it as "password" (src/db/shared.ts PASSWORD_HASH_COLUMN, same names).
-  IF TG_OP = 'UPDATE' THEN
-    FOR pw_key IN
-      SELECT k FROM unnest(CASE WHEN fast_path THEN TG_ARGV[1]::text[] ELSE ARRAY(SELECT jsonb_object_keys(old_raw)) END) AS k
-       WHERE k ~* '^(encrypted_?password|([a-z0-9]+_)*password_?digest|(hashed|crypted)_?password|password_?(hash|crypted))$'
-         AND old_raw->k IS DISTINCT FROM new_raw->k
-    LOOP
-      old_json := old_json || jsonb_build_object(pw_key, '[FILTERED]');
-      new_json := new_json || jsonb_build_object(pw_key, '[CHANGED]');
-    END LOOP;
-  END IF;
+    -- Serialize each row once; everything below reads these.
+    IF TG_OP <> 'INSERT' THEN
+      old_raw := to_jsonb(OLD);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+      new_raw := to_jsonb(NEW);
+    END IF;
 
-  -- Nothing visible changed (only sensitive columns, or a no-op
-  -- UPDATE): skip the row.
-  IF TG_OP = 'UPDATE' AND old_json = new_json THEN
-    RETURN NEW;
-  END IF;
+    -- Sensitive columns are dropped HERE, so they are never stored in
+    -- ezlogs_audit_log (not only filtered later by the agent).
+    -- Fast path: ezlogs_track() precomputed the table's sensitive column
+    -- names (TG_ARGV[1]), its full column-name set in jsonb key order
+    -- (TG_ARGV[2]) and the pattern version (TG_ARGV[3]); removing a fixed
+    -- key list costs a few µs. If the column NAMES changed since then
+    -- (add / drop / rename), the patterns changed, or the trigger predates
+    -- 0.2.0, fall back to checking every key by name (~60µs per row image).
+    IF TG_NARGS >= 4
+       AND TG_ARGV[3] = public.ezlogs_patterns_version()
+       AND ARRAY(SELECT jsonb_object_keys(COALESCE(new_raw, old_raw))) = TG_ARGV[2]::text[] THEN
+      old_json := old_raw - TG_ARGV[1]::text[];
+      new_json := new_raw - TG_ARGV[1]::text[];
+      fast_path := true;
+    ELSE
+      old_json := public.ezlogs_strip_sensitive(old_raw);
+      new_json := public.ezlogs_strip_sensitive(new_raw);
+    END IF;
 
-  -- Schema-qualified for double-safety. With search_path pinned above
-  -- the unqualified form would also work, but explicit-public removes
-  -- one whole class of "unexpected schema in path" failures.
+    -- Prefer NEW's PK value when present (INSERT/UPDATE), fall back to
+    -- OLD's (DELETE). Read from the STRIPPED rows, so a PK named like a
+    -- secret (a `token` table keyed by the token) yields NULL, not the
+    -- secret. `->>X` returns NULL when X doesn't exist or is NULL.
+    resource_id_value := COALESCE(new_json->>pk_column_name, old_json->>pk_column_name);
+    -- A password hash that changed is kept as a fact only: two fixed markers, never anything read
+    -- from the hash. The agent sends it as "password" (src/db/shared.ts PASSWORD_HASH_COLUMN, same names).
+    IF TG_OP = 'UPDATE' THEN
+      FOR pw_key IN
+        SELECT k FROM unnest(CASE WHEN fast_path THEN TG_ARGV[1]::text[] ELSE ARRAY(SELECT jsonb_object_keys(old_raw)) END) AS k
+         WHERE k ~* '^(encrypted_?password|([a-z0-9]+_)*password_?digest|(hashed|crypted)_?password|password_?(hash|crypted))$'
+           AND old_raw->k IS DISTINCT FROM new_raw->k
+      LOOP
+        old_json := old_json || jsonb_build_object(pw_key, '[FILTERED]');
+        new_json := new_json || jsonb_build_object(pw_key, '[CHANGED]');
+      END LOOP;
+    END IF;
+
+    -- Nothing visible changed (only sensitive columns, or a no-op
+    -- UPDATE): skip the row.
+    IF TG_OP = 'UPDATE' AND old_json = new_json THEN
+      RETURN NEW;
+    END IF;
+
+    -- `current_setting(_, true)` returns NULL when the GUC is unset; NULLIF(_, '')
+    -- normalizes the '' a session returns once it has read the setting.
+    actor_value := COALESCE(NULLIF(current_setting('ezlogs.actor_id', true), ''),
+                            (public.ezlogs_statement_tag())[2]);
+    correlation_value := public.ezlogs_request_correlation_id();
+    PERFORM set_config('ezlogs.tx_rows', (recorded + 1)::text, true);
+  EXCEPTION
+    WHEN lock_not_available THEN
+      -- Our table is locked (VACUUM FULL, an index build): skip the row. One
+      -- warning per transaction, never one per row of a large statement.
+      IF current_setting('ezlogs.lock_warned', true) IS DISTINCT FROM '1' THEN
+        RAISE WARNING '[ezlogs] ezlogs_audit_log is locked: changes made while it is are not recorded';
+        PERFORM set_config('ezlogs.lock_warned', '1', true);
+      END IF;
+      RETURN COALESCE(NEW, OLD);
+    WHEN others THEN
+      RAISE WARNING '[ezlogs] audit trigger on % failed (continuing): %',
+        TG_TABLE_NAME, SQLERRM;
+      RETURN COALESCE(NEW, OLD);
+  END;
+
+  -- The audit table removed by hand: skip, never fail the write.
+  IF to_regclass('public.ezlogs_audit_log') IS NULL THEN
+    RETURN COALESCE(NEW, OLD);
+  END IF;
   INSERT INTO public.ezlogs_audit_log (
     table_name, op,
     old_row, new_row,
@@ -258,35 +374,66 @@ BEGIN
     old_json,
     new_json,
     resource_id_value,
-    -- `current_setting(_, true)` returns NULL when the GUC is unset
-    -- (the second arg = missing_ok). Without `true`, an unsignaled
-    -- request would raise and roll back the user's mutation — we
-    -- never want that.
-    --
-    -- NULLIF(_, '') normalizes empty strings to NULL. Postgres caches
-    -- references to a custom GUC in a session — once any function in
-    -- the session has read it, subsequent reads return '' (not NULL)
-    -- when the GUC is unset on the next request. The agent reader
-    -- treats both as "no actor" — coercing here means downstream
-    -- (TS code, dashboard) only has to check one shape.
-    NULLIF(current_setting('ezlogs.actor_id',     true), ''),
-    public.ezlogs_request_correlation_id()
+    actor_value,
+    correlation_value
   );
 
   -- AFTER triggers ignore the return value, but plpgsql requires one.
   -- COALESCE handles INSERT (NEW), UPDATE (NEW), DELETE (OLD).
   RETURN COALESCE(NEW, OLD);
-EXCEPTION
-  -- HARD CONTRACT: the agent's audit logic must NEVER break the
-  -- customer's mutation. If anything in this trigger raises (audit
-  -- log dropped, permissions revoked, disk full, schema drift, etc.)
-  -- we swallow it, raise a WARNING for the DBA, and let the user's
-  -- INSERT/UPDATE/DELETE proceed. Losing audit data is recoverable;
-  -- breaking the customer's app is not.
-  WHEN others THEN
-    RAISE WARNING '[ezlogs] audit trigger on % failed (continuing): %',
-      TG_TABLE_NAME, SQLERRM;
-    RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+-- After each statement on a tracked table: the rows past the transaction's
+-- budget (ezlogs_audit_trigger) recorded as one change with their exact
+-- count, `{"ezlogs_bulk": {"row_count": N}}`, which the agent sends as a
+-- bulk change. Same contract: read-only work in the inner block, one insert.
+CREATE OR REPLACE FUNCTION public.ezlogs_audit_overflow() RETURNS trigger
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path = public, pg_temp
+AS $$
+DECLARE
+  table_label       text;
+  over_key          text;
+  overflow          bigint;
+  actor_value       text;
+  correlation_value text;
+BEGIN
+  BEGIN
+    table_label := COALESCE(NULLIF(TG_ARGV[0], ''), TG_TABLE_NAME);
+    over_key := 'ezlogs.over_' || md5(table_label || TG_OP);
+    overflow := COALESCE(NULLIF(current_setting(over_key, true), '')::bigint, 0);
+    IF overflow = 0 THEN
+      RETURN NULL;
+    END IF;
+    PERFORM set_config(over_key, '0', true);
+    LOCK TABLE public.ezlogs_audit_log IN ROW EXCLUSIVE MODE NOWAIT; -- as in ezlogs_audit_trigger
+    actor_value := COALESCE(NULLIF(current_setting('ezlogs.actor_id', true), ''),
+                            (public.ezlogs_statement_tag())[2]);
+    correlation_value := public.ezlogs_request_correlation_id();
+  EXCEPTION
+    WHEN others THEN
+      -- The failed block's reset of the count is undone with it: clear it here,
+      -- or the next statement's summary would carry this one's rows.
+      IF over_key IS NOT NULL THEN
+        PERFORM set_config(over_key, '0', true);
+      END IF;
+      IF SQLSTATE <> '55P03' THEN
+        RAISE WARNING '[ezlogs] audit summary on % failed (continuing): %', TG_TABLE_NAME, SQLERRM;
+      ELSIF current_setting('ezlogs.lock_warned', true) IS DISTINCT FROM '1' THEN
+        RAISE WARNING '[ezlogs] ezlogs_audit_log is locked: changes made while it is are not recorded';
+        PERFORM set_config('ezlogs.lock_warned', '1', true);
+      END IF;
+      RETURN NULL;
+  END;
+  IF to_regclass('public.ezlogs_audit_log') IS NULL THEN
+    RETURN NULL;
+  END IF;
+  INSERT INTO public.ezlogs_audit_log (table_name, op, old_row, new_row, resource_id, actor_id, correlation_id)
+  VALUES (table_label, TG_OP, NULL, jsonb_build_object('ezlogs_bulk', jsonb_build_object('row_count', overflow)),
+          NULL, actor_value, correlation_value);
+  RETURN NULL;
 END;
 $$;
 
@@ -360,13 +507,35 @@ BEGIN
   -- partition, where TG_TABLE_NAME is the partition
   -- (`events_2026_11`); the argument keeps the parent's name.
   trigger_args := format(
-    '%L, %L, %L, %L, %L',
+    '%L, %L, %L, %L, %L, %L',
     COALESCE(pk_column_name, ''),
     sensitive_columns::text,
     all_columns::text,
     public.ezlogs_patterns_version(),
-    target_table
+    target_table,
+    -- The 6th: this table has the statement trigger that records rows past a
+    -- transaction's budget. Not a partitioned table: a write made directly
+    -- to one of its partitions fires no statement trigger of the parent.
+    CASE WHEN (SELECT relkind FROM pg_class WHERE oid = format('public.%I', target_table)::regclass) = 'p'
+         THEN '' ELSE 'bulk' END
   );
+
+  -- The statement trigger that records a transaction's rows past its budget
+  -- as one bulk change (ezlogs_audit_overflow); added once, also to tables
+  -- tracked before it existed.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger t
+     WHERE t.tgname = 'ezlogs_audit_bulk'
+       AND t.tgrelid = format('public.%I', target_table)::regclass
+  ) THEN
+    EXECUTE format(
+      'CREATE TRIGGER ezlogs_audit_bulk '
+      'AFTER INSERT OR UPDATE OR DELETE ON %I '
+      'FOR EACH STATEMENT EXECUTE FUNCTION public.ezlogs_audit_overflow(%L)',
+      target_table,
+      target_table
+    );
+  END IF;
 
   -- Already attached with exactly these arguments (same PK, columns and
   -- pattern version): leave it alone — no DROP TRIGGER, no table lock.
@@ -406,6 +575,9 @@ AS $$
 BEGIN
   EXECUTE format(
     'DROP TRIGGER IF EXISTS ezlogs_audit ON %I', target_table
+  );
+  EXECUTE format(
+    'DROP TRIGGER IF EXISTS ezlogs_audit_bulk ON %I', target_table
   );
 END;
 $$;
@@ -447,13 +619,13 @@ DECLARE
 BEGIN
   EXECUTE 'REVOKE ALL ON TABLE public.ezlogs_audit_log FROM PUBLIC';
   EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC', seq);
-  EXECUTE 'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger() FROM PUBLIC';
+  EXECUTE 'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow() FROM PUBLIC';
   FOREACH role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
       EXECUTE format('REVOKE ALL ON TABLE public.ezlogs_audit_log FROM %I', role);
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM %I', seq, role);
       EXECUTE format(
-        'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger() FROM %I',
+        'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow() FROM %I',
         role
       );
     END IF;

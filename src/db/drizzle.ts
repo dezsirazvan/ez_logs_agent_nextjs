@@ -56,30 +56,47 @@ function transactionStep(query: string): "begin" | "commit" | "rollback" | "save
 // open at once (Promise.all of db.transaction) nothing is held: writes go out at once, never dropped.
 interface TxState {
   frames: DbEventInput[][];
+  /** Per frame: writes past MAX_HELD, counted by model and operation (never held one by one). */
+  counts: Array<Map<string, { modelClass: string; operation: DbEventInput["operation"]; n: number }>>;
+  held: number;
   open: number;
   ambiguous: boolean;
+}
+
+/** Writes of one open transaction held one by one; past this they are only counted (a bulk import). */
+const MAX_HELD = 1_000;
+/** And across every request of the process at once (many concurrent imports), as the Rails agent. */
+const MAX_HELD_PROCESS = 50_000;
+const HELD_KEY = Symbol.for("ezlogs-nextjs:drizzle-held");
+function processHeld(delta = 0): number {
+  const g = globalThis as unknown as Record<symbol, number | undefined>;
+  g[HELD_KEY] = Math.max(0, (g[HELD_KEY] ?? 0) + delta);
+  return g[HELD_KEY]!;
 }
 
 function txState(): TxState | null {
   const scope = currentScope();
   if (!scope) return null;
-  return ((scope.drizzleTx as unknown as TxState | undefined) ??= { frames: [], open: 0, ambiguous: false }) as TxState;
+  return ((scope.drizzleTx as unknown as TxState | undefined) ??= { frames: [], counts: [], held: 0, open: 0, ambiguous: false }) as TxState;
 }
 
 function onTransactionStep(step: NonNullable<ReturnType<typeof transactionStep>>): void {
   const state = txState();
   if (!state) return;
   const frames = state.frames;
+  const counts = state.counts;
   if (step === "begin") {
     state.open += 1;
     if (state.open > 1) {
       state.ambiguous = true;
-      const held = frames.flat();
-      frames.length = 0;
-      for (const input of held) emitDbEvent(input);
+      emitHeld(state);
     } else {
+      processHeld(-state.held); // a transaction never ended (a dropped connection): its holds released
       frames.length = 0;
+      counts.length = 0;
+      state.held = 0;
       frames.push([]);
+      counts.push(new Map());
     }
     return;
   }
@@ -94,32 +111,81 @@ function onTransactionStep(step: NonNullable<ReturnType<typeof transactionStep>>
   }
   switch (step) {
     case "savepoint":
-      if (frames.length > 0) frames.push([]);
+      if (frames.length > 0) {
+        frames.push([]);
+        counts.push(new Map());
+      }
       break;
     case "release": {
       const top = frames.length > 1 ? frames.pop()! : null;
+      const topCounts = counts.length > 1 ? counts.pop()! : null;
       if (top) frames[frames.length - 1]!.push(...top);
+      if (topCounts) mergeCounts(counts[counts.length - 1]!, topCounts);
       break;
     }
     case "rollback_to":
-      if (frames.length > 1) frames.pop();
+      if (frames.length > 1) {
+        const dropped = frames.pop()!.length;
+        state.held -= dropped;
+        processHeld(-dropped);
+        counts.pop();
+      }
       break;
     case "rollback":
+      processHeld(-state.held);
       frames.length = 0;
+      counts.length = 0;
+      state.held = 0;
       break;
-    case "commit": {
-      const writes = frames.flat();
-      frames.length = 0;
-      for (const input of writes) emitDbEvent(input);
+    case "commit":
+      emitHeld(state);
       break;
-    }
+  }
+}
+
+function mergeCounts(
+  into: TxState["counts"][number],
+  from: TxState["counts"][number],
+): void {
+  for (const [key, c] of from) {
+    const prev = into.get(key);
+    if (prev) prev.n += c.n;
+    else into.set(key, { ...c });
+  }
+}
+
+/** Sends what the transaction held: its writes one by one, then each counted kind as one bulk step. */
+function emitHeld(state: TxState): void {
+  const writes = state.frames.flat();
+  const total = new Map() as TxState["counts"][number];
+  for (const frame of state.counts) mergeCounts(total, frame);
+  processHeld(-state.held);
+  state.frames.length = 0;
+  state.counts.length = 0;
+  state.held = 0;
+  for (const input of writes) emitDbEvent(input);
+  for (const c of total.values()) {
+    emitDbEvent({ modelClass: c.modelClass, operation: c.operation, resourceId: null, rowCount: c.n });
   }
 }
 
 function emitOrHold(input: DbEventInput): void {
   const state = currentScope() ? txState() : null;
-  if (state && !state.ambiguous && state.frames.length > 0) state.frames[state.frames.length - 1]!.push(input);
-  else emitDbEvent(input);
+  if (!state || state.ambiguous || state.frames.length === 0) {
+    emitDbEvent(input);
+    return;
+  }
+  if (state.held < MAX_HELD && processHeld() < MAX_HELD_PROCESS) {
+    state.frames[state.frames.length - 1]!.push(input);
+    state.held++;
+    processHeld(1);
+    return;
+  }
+  const frameCounts = state.counts[state.counts.length - 1]!;
+  const key = `${input.modelClass}\u0000${input.operation}`;
+  const c = frameCounts.get(key);
+  if (c) c.n++;
+  else frameCounts.set(key, { modelClass: input.modelClass, operation: input.operation, n: 1 });
 }
 
 interface DrizzleLogger {

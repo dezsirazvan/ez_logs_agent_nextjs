@@ -1,52 +1,47 @@
-// patchPgClient — transparent SET LOCAL injection for the `pg` driver.
+// patchPgClient — tags the statements a request sends through `pg` so the
+// audit trigger knows which request (and person) made each row change.
 //
-// Without this, every customer mutation has to be hand-wrapped with
-// `getDatabaseContext()` + `tx.execute(SET ...)` so the audit trigger
-// sees the request's actor + correlation id. In a typical Next.js
-// app that's 30–50 wraps of identical boilerplate.
+// How: each statement sent inside a captured request (or job) gets a
+// comment appended at the very end of its text,
 //
-// What the patch does — and ONLY does:
+//     <the app's SQL>
+//     /*ezlogs:<correlation id>:<actor token>*/
 //
-//   `Client.prototype.query` (which `Pool.query` routes through under
-//   the hood) is wrapped. Every call goes through three states:
+// which the trigger reads from current_query() (00_install.sql,
+// ezlogs_statement_tag). The comment is the only change:
+//   - no transaction of ours, no set_config, no extra round trip: the
+//     app's statements, transactions and savepoints run exactly as sent;
+//   - writes made by a function (`select my_fn()`) are tagged too, since
+//     current_query() is the client's top-level statement;
+//   - works through transaction poolers (pgbouncer, Supavisor): the tag
+//     travels with the statement, never with the session;
+//   - pg_stat_statements groups as before (its query id ignores comments).
+// Left untagged (rows still ship, as their own action, never on another
+// request): named prepared statements (`{ name, text }`: pg requires the
+// same text for a name, and a per-request text would defeat the cache),
+// submittables (cursors, streams, COPY), and transaction / session
+// control statements (BEGIN, COMMIT, SET, …), which write nothing.
 //
-//     idle → user issues a query
-//        ├─ no actor + no correlation → pass through unchanged
-//        ├─ user's SQL starts with BEGIN/START TRANSACTION → record
-//        │   in-tx state on this Client, pass through. The next
-//        │   substantive query in this tx triggers our SET LOCAL
-//        │   injection (once).
-//        └─ otherwise → wrap user's SQL as
-//             BEGIN; SET LOCAL ezlogs.actor_id; SET LOCAL ezlogs.correlation_id;
-//             <user SQL>; COMMIT;
-//           via a single multi-statement query string. Atomic; one
-//           round-trip from the customer's perspective.
+// The tag carries only the agent's own correlation id format and an
+// opaque actor token (actor-tokens.ts): no person's id is ever in the
+// statement's text, which reaches database logs and APM spans. Nothing in
+// it can end the comment early; an app's data (a string literal) can
+// never come after it.
 //
-//     in_tx → user issues a sub-query inside their own transaction
-//             (Drizzle's `db.transaction(async tx => …)`, Prisma's
-//             `$transaction(async tx => …)`, raw `client.query("BEGIN")`)
-//        ├─ if we haven't injected SET LOCAL yet → run our SET first,
-//        │   then the user's query.
-//        ├─ COMMIT/ROLLBACK → flip back to idle. Reset the injected
-//        │   flag so the next tx gets fresh GUCs.
-//        └─ otherwise → pass through unchanged.
+// Also: Pool.connect callbacks run in their caller's async context
+// (patchPgPool), so a queued `pool.query` is tagged with its own
+// request's id, never the one whose release handed it the client.
 //
-// Reentrance and ordering:
-//   - The patch never opens a tx implicitly when one is already open
-//     on the same Client (Postgres rejects nested BEGINs).
-//   - The agent wraps standalone statements in a tx because Postgres
-//     `set_config(_, _, true)` (= SET LOCAL) only takes effect inside
-//     a transaction. Outside one, the GUC silently doesn't stick.
-//
-// The patch is idempotent and safe to call from `ezlogs.init` — it
-// short-circuits if it's already been applied to the same Client
-// constructor.
+// Idempotent; safe to call from `ezlogs.init`.
 
-import type { ActorContext } from "../configuration.js";
 import { getCurrentActor } from "../actor.js";
-import { current as currentCorrelation } from "../correlation.js";
+import { current as currentCorrelation, currentScope } from "../correlation.js";
+import { actorTokenFor, ACTOR_TOKEN } from "./actor-tokens.js";
+import { notePgProbe } from "./pg-probe.js";
 import { logger } from "../logger.js";
 import { makeAsyncContextCapture } from "../edge-fallback.js";
+import { isWriteSql, sqlHead } from "../db/sql-write.js";
+import { noteTaggedWrite } from "./reader.js";
 
 interface PgQueryConfig {
   text?: string;
@@ -87,22 +82,18 @@ interface PgModule {
   Pool?: PgPoolCtor;
 }
 
-/** Per-Client tx state, keyed by the Client instance. */
-type ClientTxState = {
-  inTx: boolean;
-  /** Have we already injected SET LOCAL into the current tx? */
-  injected: boolean;
-  /**
-   * Settles when the agent's in-flight BEGIN..COMMIT wrap on this
-   * Client is done. Null when none is running.
-   */
-  busy: Promise<void> | null;
-};
-const txState = new WeakMap<object, ClientTxState>();
+/** The agent's own correlation id format (correlation.ts); anything else is never put in a tag. */
+const CORRELATION_ID = /^ezl_[0-9]{1,16}_[0-9a-f]{8}$/;
+/** Statements that write nothing and that some tools expect verbatim: never tagged. */
+const CONTROL_VERBS = new Set([
+  "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE",
+  "SET", "RESET", "SHOW", "DISCARD", "DEALLOCATE", "PREPARE", "EXECUTE",
+  "LISTEN", "UNLISTEN", "NOTIFY", "LOCK", "VACUUM", "ANALYZE", "EXPLAIN",
+]);
 
 /**
- * Patch `pg.Client.prototype.query` to inject SET LOCAL for the
- * current request's actor + correlation. Idempotent.
+ * Patch `pg.Client.prototype.query` to tag the current request's
+ * statements. Idempotent.
  *
  * Pass the customer's `pg` module (e.g. `import * as pg from "pg"; ezlogs.init({patchPgClient: pg})`)
  * so we patch the instance the customer's code is using. Importing
@@ -120,15 +111,58 @@ export function patchPgClient(pgModule: PgModule): void {
 
   const originalQuery = proto.query;
   proto.query = function patchedQuery(this: object, config, values, callback) {
-    return runPatchedQuery(
-      this,
-      originalQuery as PgClientQuery,
-      config,
-      values,
-      callback,
-    );
+    let sent: PgQueryArg = config;
+    try {
+      noteProbe(config, values);
+      sent = tagged(config);
+    } catch (error) {
+      // Never the app's error: the statement goes out as the app wrote it.
+      logger.debug(`patchPgClient: tagging skipped: ${error instanceof Error ? error.message : String(error)}`);
+      sent = config;
+    }
+    return (originalQuery as PgClientQuery).call(this, sent, values, callback);
   } as PgClientQuery;
   proto._ezlogsPatched = true;
+}
+
+/** The Prisma extension's set_config query, sent through this `pg`: its client is tagged here (pg-probe.ts). */
+function noteProbe(config: PgQueryArg, values: unknown): void {
+  const text = typeof config === "string" ? config : config?.text;
+  if (typeof text !== "string" || !text.startsWith(PROBE_SQL_START)) return;
+  const list = Array.isArray(values) ? values : typeof config === "object" ? config.values : null;
+  if (Array.isArray(list)) notePgProbe(list[2]);
+}
+const PROBE_SQL_START = "SELECT set_config('ezlogs.correlation_id', $1, TRUE), set_config('ezlogs.actor_id', $2, TRUE), $3";
+
+/**
+ * The statement to send: the app's own, with the request's tag appended
+ * when there is a request and the statement can carry one. Never mutates
+ * the app's config object.
+ */
+function tagged(config: PgQueryArg): PgQueryArg {
+  const correlationId = currentCorrelation();
+  if (!correlationId || !CORRELATION_ID.test(correlationId)) return config;
+  if (typeof config === "object" && config !== null) {
+    if (typeof config.submit === "function") return config; // cursor, stream, COPY, pg.Query
+    if (config.name) return config; // named prepared statement: its text must stay the same
+  }
+  const text = typeof config === "string" ? config : typeof config?.text === "string" ? config.text : null;
+  if (!text) return config;
+  const verb = /^[A-Za-z]+/.exec(sqlHead(text))?.[0]?.toUpperCase() ?? "";
+  if (CONTROL_VERBS.has(verb)) return config;
+
+  const scope = currentScope();
+  const tag = statementTag(correlationId, scope ? actorTokenFor(scope, getCurrentActor()) : null);
+  // A write (or a procedure call) leaves rows for this request to claim. A
+  // write made by a function in a SELECT is tagged too; the sweep sends it
+  // under this request's id a few minutes later.
+  if (isWriteSql(text) || verb === "CALL") noteTaggedWrite(correlationId);
+  return typeof config === "string" ? `${text}${tag}` : { ...config, text: `${text}${tag}` };
+}
+
+/** `\n/*ezlogs:<id>:<actor token>*\/`, on its own line so an app's trailing `-- comment` never hides it. */
+export function statementTag(correlationId: string, actorToken: string | null): string {
+  return `\n/*ezlogs:${correlationId}:${actorToken && ACTOR_TOKEN.test(actorToken) ? actorToken : ""}*/`;
 }
 
 /**
@@ -162,309 +196,5 @@ function patchPgPool(Pool: PgPoolCtor | undefined): void {
   proto._ezlogsPoolPatched = true;
 }
 
-function runPatchedQuery(
-  client: object,
-  original: PgClientQuery,
-  config: PgQueryArg,
-  values: unknown,
-  callback: unknown,
-): unknown {
-  const state = ensureState(client);
-
-  // One Client shared by concurrent callers: a wrap is several queries,
-  // so a query issued meanwhile would land inside the wrap's transaction
-  // and be tagged with its correlation id. Queue it behind the wrap, the
-  // way pg queues it behind any single query (same order, and decided
-  // when it runs, in its caller's context).
-  if (state.busy) {
-    const queued = state.busy.then(() =>
-      runPatchedQuery(client, original, config, values, callback),
-    );
-    // pg returns a submittable (cursor, stream) itself and submits it
-    // when the client is free; it reports its own errors.
-    if (isSubmittable(config)) {
-      queued.catch(() => {});
-      return config;
-    }
-    const cb = typeof callback === "function" ? callback : typeof values === "function" ? values : null;
-    if (cb) {
-      queued.catch((err) => (cb as (e: unknown) => void)(err));
-      return undefined;
-    }
-    return queued;
-  }
-
-  // Submittables (pg-cursor, pg-query-stream, pg-copy-streams, pg.Query)
-  // are used through the object pg returns (`.read`, `.pipe`, `.on`), so
-  // they are never wrapped: pg gets them untouched and the caller gets
-  // them back. A write made this way is untagged (its own action).
-  if (isSubmittable(config)) return original.call(client, config, values, callback);
-
-  const text = extractQueryText(config);
-  const verb = leadingVerb(text);
-
-  // Case 1: BEGIN / START TRANSACTION — flip state, run as-is. The
-  // next substantive query in this tx triggers our SET LOCAL.
-  if (verb === "BEGIN" || verb === "START") {
-    state.inTx = true;
-    state.injected = false;
-    return original.call(client, config, values, callback);
-  }
-
-  // Case 2: COMMIT / ROLLBACK — leave the tx, reset flags.
-  if (verb === "COMMIT" || verb === "ROLLBACK" || verb === "END") {
-    const result = original.call(client, config, values, callback);
-    state.inTx = false;
-    state.injected = false;
-    return result;
-  }
-
-  // Case 3: inside a customer-opened tx — inject SET LOCAL once,
-  // then run the user's query.
-  if (state.inTx) {
-    if (state.injected) {
-      return original.call(client, config, values, callback);
-    }
-    const ctx = snapshotContext();
-    if (!ctx.actorId && !ctx.correlationId) {
-      // Nothing to inject; just pass through. Mark injected=true so
-      // we don't re-check on every sub-query in this tx.
-      state.injected = true;
-      return original.call(client, config, values, callback);
-    }
-    state.injected = true;
-    return injectAndRun(client, original, config, values, callback, ctx);
-  }
-
-  // Case 4: standalone statement, no tx open. Wrap in our own tx so
-  // SET LOCAL takes effect.
-  const ctx = snapshotContext();
-  if (!ctx.actorId && !ctx.correlationId) {
-    return original.call(client, config, values, callback);
-  }
-  return wrapInTx(client, original, config, values, callback, ctx);
-}
-
-interface CtxSnapshot {
-  actorId: string | null;
-  correlationId: string | null;
-}
-
-function snapshotContext(): CtxSnapshot {
-  const actor: ActorContext | null = getCurrentActor();
-  return {
-    actorId: actor && actor.id ? actor.id : null,
-    correlationId: currentCorrelation(),
-  };
-}
-
-/**
- * Inside-existing-tx path: await each SET LOCAL call before the
- * user's query. We previously fire-and-forgot the SETs (relying on
- * pg's per-Client serialization), but that triggers the `Calling
- * client.query() when the client is already executing a query` pg@9
- * deprecation warning. Awaiting is correct anyway — the user's
- * query needs the GUCs visible.
- *
- * If a SET fails (network blip, role lacking privileges), we swallow
- * and continue; the trigger reads with `current_setting(_, true)` so
- * a missing GUC just yields NULL on the audit row instead of crashing
- * the customer's mutation.
- */
-async function injectAndRun(
-  client: object,
-  original: PgClientQuery,
-  config: PgQueryArg,
-  values: unknown,
-  callback: unknown,
-  ctx: CtxSnapshot,
-): Promise<unknown> {
-  if (ctx.actorId) {
-    await safeSet(client, original, {
-      text: "SELECT set_config('ezlogs.actor_id', $1, true)",
-      values: [ctx.actorId],
-    });
-  }
-  if (ctx.correlationId) {
-    await safeSet(client, original, {
-      text: "SELECT set_config('ezlogs.correlation_id', $1, true)",
-      values: [ctx.correlationId],
-    });
-  }
-  return original.call(client, config, values, callback);
-}
-
-async function safeSet(
-  client: object,
-  original: PgClientQuery,
-  cfg: PgQueryConfig,
-): Promise<void> {
-  try {
-    const result = original.call(client, cfg);
-    if (result && typeof (result as Promise<unknown>).then === "function") {
-      await (result as Promise<unknown>);
-    }
-  } catch (err) {
-    logger.debug(
-      `patchPgClient: SET LOCAL failed (continuing): ${
-        err instanceof Error ? err.message : String(err)
-      }`,
-    );
-  }
-}
-
-/**
- * Standalone path: wrap the user's single statement in a tx so SET
- * LOCAL takes effect for it.
- *
- * Critical detail — we MUST NOT forward the caller's callback to
- * `original.call(client, config, values, callback)`. When the call
- * came in via `pool.query()`, that callback is pg-pool's internal
- * "release the connection" callback. If we let it fire after the
- * user's INSERT completes (before our COMMIT runs), pg-pool returns
- * the connection to the idle pool, our COMMIT lands on the wrong
- * connection (or errors silently), and the BEGIN on the released
- * connection rolls back — leaving the audit row with NULL actor +
- * correlation. So we always run the user's query in promise mode and
- * fire the callback ourselves AFTER COMMIT.
- */
-function wrapInTx(
-  client: object,
-  original: PgClientQuery,
-  config: PgQueryArg,
-  values: unknown,
-  callback: unknown,
-  ctx: CtxSnapshot,
-): unknown {
-  const state = ensureState(client);
-
-  // Resolve the user-supplied callback (it might be in the `values`
-  // slot for the (text, callback) overload).
-  let userCb: ((err: Error | null, result?: unknown) => void) | null = null;
-  let realValues: unknown = values;
-  if (typeof callback === "function") {
-    userCb = callback as (err: Error | null, result?: unknown) => void;
-  } else if (typeof values === "function") {
-    userCb = values as (err: Error | null, result?: unknown) => void;
-    realValues = undefined;
-  }
-
-  const begin = original.call(client, "BEGIN") as Promise<unknown>;
-  if (!begin || typeof begin.then !== "function") {
-    // Non-promise return — bail out of the wrap.
-    return original.call(client, config, values, callback);
-  }
-
-  const wrapped = begin
-    .then(async () => {
-      state.inTx = true;
-      state.injected = true;
-      if (ctx.actorId) {
-        await original.call(client, {
-          text: "SELECT set_config('ezlogs.actor_id', $1, true)",
-          values: [ctx.actorId],
-        });
-      }
-      if (ctx.correlationId) {
-        await original.call(client, {
-          text: "SELECT set_config('ezlogs.correlation_id', $1, true)",
-          values: [ctx.correlationId],
-        });
-      }
-    })
-    .then(() =>
-      // Run the user's actual query in promise mode — DO NOT forward
-      // the caller's callback. See comment above.
-      original.call(client, config, realValues),
-    )
-    .then(
-      async (result) => {
-        await original.call(client, "COMMIT");
-        state.inTx = false;
-        state.injected = false;
-        return result;
-      },
-      async (err) => {
-        try {
-          await original.call(client, "ROLLBACK");
-        } catch {
-          // ROLLBACK can itself fail when the connection's already in
-          // a bad state — swallow; the original error is what the
-          // customer needs to see.
-        }
-        state.inTx = false;
-        state.injected = false;
-        throw err;
-      },
-    );
-
-  const done = wrapped.then(
-    () => {},
-    () => {},
-  );
-  state.busy = done;
-  void done.then(() => {
-    if (state.busy === done) state.busy = null;
-  });
-
-  // Re-bridge to a callback if the caller used callback-style. Pool's
-  // internal handler does this — firing the callback signals "release
-  // the connection."
-  if (userCb) {
-    wrapped.then(
-      (result) => userCb!(null, result),
-      (err) => userCb!(err instanceof Error ? err : new Error(String(err))),
-    );
-    return undefined;
-  }
-  return wrapped;
-}
-
-function ensureState(client: object): ClientTxState {
-  let s = txState.get(client);
-  if (!s) {
-    s = { inTx: false, injected: false, busy: null };
-    txState.set(client, s);
-  }
-  return s;
-}
-
-function isSubmittable(config: PgQueryArg): boolean {
-  return typeof config === "object" && config !== null && typeof config.submit === "function";
-}
-
-function extractQueryText(config: PgQueryArg): string {
-  if (typeof config === "string") return config;
-  if (config && typeof config === "object" && typeof config.text === "string") {
-    return config.text;
-  }
-  return "";
-}
-
-/**
- * Returns the leading verb of a SQL string in upper case, with leading
- * whitespace and one-line comments stripped. Used to detect
- * BEGIN/COMMIT/etc. We deliberately don't try to parse — just match
- * the obvious cases.
- */
-function leadingVerb(text: string): string {
-  let s = text;
-  // Strip leading whitespace and `-- ...` line comments.
-  while (true) {
-    const before = s.length;
-    s = s.replace(/^\s+/, "");
-    s = s.replace(/^--[^\n]*\n?/, "");
-    if (s.length === before) break;
-  }
-  const m = /^[A-Za-z]+/.exec(s);
-  return m ? m[0]!.toUpperCase() : "";
-}
-
-/** Test-only: clear the per-client tx state so tests don't leak. */
-export function _resetPatchPgStateForTests(): void {
-  // WeakMap doesn't support clear; create a fresh one.
-  // We do this by reflecting at the module level — the import is
-  // re-bound in the test file. Acceptable since this is test-only.
-  // Alternative would be making txState a plain Map, but WeakMap is
-  // preferable for production (no leak on long-lived clients).
-}
+/** Test-only: kept for older tests; the patch holds no per-client state any more. */
+export function _resetPatchPgStateForTests(): void {}

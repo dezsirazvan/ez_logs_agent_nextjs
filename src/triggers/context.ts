@@ -30,6 +30,7 @@
 import { getCurrentActor } from "../actor.js";
 import { current as currentCorrelation } from "../correlation.js";
 import { logger } from "../logger.js";
+import { noteTaggedWrite } from "./reader.js";
 
 /**
  * Minimal SQL executor shape. Anything that can `await fn(sql, params)`
@@ -101,6 +102,7 @@ export async function applyDatabaseContext(exec: SqlExecutor): Promise<void> {
         `SELECT set_config('ezlogs.correlation_id', $1, true)`,
         [correlationId],
       );
+      noteTaggedWrite(correlationId);
     }
   } catch (err) {
     // Don't break the customer's transaction over our auditing call.

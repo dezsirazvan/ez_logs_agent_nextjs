@@ -27,6 +27,8 @@ import { makeAsyncContextCapture } from "../edge-fallback.js";
 import { current as currentCorrelation } from "../correlation.js";
 import { getCurrentActor } from "../actor.js";
 import { configuration } from "../configuration.js";
+import { noteTaggedWrite } from "../triggers/reader.js";
+import { newPgProbeId, pgProbeSeen } from "../triggers/pg-probe.js";
 import {
   emitDbEvent,
   resolveDisplayName,
@@ -170,19 +172,35 @@ export function buildPrismaExtension(
 
 // The actor id is stored on the audit row, so a row keeps its writer's
 // actor whichever scope claims it ('' = none; the trigger reads it as NULL).
+// $3 is the client's probe id (triggers/pg-probe.ts), read by nothing in SQL.
 const SET_CONTEXT_SQL =
-  "SELECT set_config('ezlogs.correlation_id', $1, TRUE), set_config('ezlogs.actor_id', $2, TRUE)";
+  "SELECT set_config('ezlogs.correlation_id', $1, TRUE), set_config('ezlogs.actor_id', $2, TRUE), $3::text";
+
+/** Each client's probe id, and the clients whose statements are known to go through the patched `pg`. */
+let probeIds = new WeakMap<object, string>();
+let throughPatchedPg = new WeakSet<object>();
 
 async function runTagged(
   client: TaggingClient | null,
   ctx: QueryExtensionContext,
 ): Promise<unknown> {
   if (!shouldTag(client, ctx)) return ctx.query(ctx.args);
+  // The patched `pg` tags this client's statements itself (and notes the write):
+  // no transaction of ours, no extra round trip.
+  if (throughPatchedPg.has(client!)) return ctx.query(ctx.args);
   try {
+    const correlationId = currentCorrelation();
+    let probe = probeIds.get(client!);
+    if (!probe) {
+      probe = newPgProbeId();
+      probeIds.set(client!, probe);
+    }
     const results = await client!.$transaction([
-      client!.$executeRawUnsafe(SET_CONTEXT_SQL, currentCorrelation(), getCurrentActor()?.id ?? ""),
+      client!.$executeRawUnsafe(SET_CONTEXT_SQL, correlationId, getCurrentActor()?.id ?? "", probe),
       ctx.query(ctx.args),
     ]);
+    noteTaggedWrite(correlationId);
+    if (pgProbeSeen(probe)) throughPatchedPg.add(client!);
     return results[1];
   } catch (error) {
     // e.g. Neon's HTTP adapter: no transactions. Nothing ran (the batch
@@ -204,6 +222,8 @@ let taggingDisabled = new WeakSet<object>();
 /** @internal test-only */
 export function _resetPrismaTaggingForTests(): void {
   taggingDisabled = new WeakSet<object>();
+  probeIds = new WeakMap<object, string>();
+  throughPatchedPg = new WeakSet<object>();
 }
 
 /**

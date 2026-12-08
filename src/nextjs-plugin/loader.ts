@@ -1087,26 +1087,143 @@ function renameExport(source: string, name: string): RenameResult {
     new RegExp(`(^|\\s)export\\s+(const|let|var)\\s+${name}${end}`, "mu"),
   ];
 
+  // Only a real declaration counts, never one inside a comment or a string
+  // (`// export async function GET(...)` above the real one, a JSDoc example):
+  // rewriting that would leave the real export in place next to ours and break
+  // the build. More than one real match: leave the file as is (not captured,
+  // never broken).
+  const skipped = nonCodeRanges(source);
   for (const pattern of patterns) {
-    const match = source.match(pattern);
+    const global = new RegExp(pattern.source, `${pattern.flags}g`);
+    const real = [...source.matchAll(global)].filter((m) => {
+      const at = m.index! + (m[1] ?? "").length; // where `export` starts
+      return !skipped.some(([from, to]) => at >= from && at < to);
+    });
+    if (real.length === 0) continue;
+    if (real.length > 1) return { source, changed: false };
+    const match = real[0]!;
     // `export const GET = a, POST = b`: dropping `export` would unexport POST too. Leave the file as is.
-    if (match && pattern === patterns[2] && declaresMoreThanOne(source, match.index! + match[0].length)) {
+    if (pattern === patterns[2] && declaresMoreThanOne(source, match.index! + match[0].length)) {
       return { source, changed: false };
     }
-    if (match) {
-      const replaced = source.replace(pattern, (full, lead) => {
-        // Strip the leading `export` keyword and rename the identifier.
-        // Preserves leading whitespace so source positions are stable.
-        const rest = full
-          .replace(/^\s*export\s+/, "")
-          .replace(new RegExp(`(?<![\\p{L}\\p{N}_$])${name}${end}`, "u"), `${ALREADY_WRAPPED_MARKER}${name}`);
-        return `${lead}${rest}`;
-      });
-      return { source: replaced, changed: true };
-    }
+    const lead = match[1] ?? "";
+    // Strip the leading `export` keyword and rename the identifier.
+    // Preserves leading whitespace so source positions are stable.
+    const rest = match[0]
+      .slice(lead.length)
+      .replace(/^\s*export\s+/, "")
+      .replace(new RegExp(`(?<![\\p{L}\\p{N}_$])${name}${end}`, "u"), `${ALREADY_WRAPPED_MARKER}${name}`);
+    const at = match.index!;
+    return { source: `${source.slice(0, at)}${lead}${rest}${source.slice(at + match[0].length)}`, changed: true };
   }
 
   return { source, changed: false };
+}
+
+/**
+ * [start, end) ranges of `source` that are comments, string / template text or
+ * regex literals, where a keyword (or a quote) is not code. A small scanner:
+ * `//` and block comments, quotes, template literals with `${…}` code inside
+ * (nested braces counted), and a `/` where an expression starts (after an
+ * operator, `(`, `,`, `return`, …) read as a regex literal up to its closing `/`
+ * on the same line, so a quote or backtick in a regex (`/'/`, `` /`/ ``) never
+ * hides the code after it.
+ */
+function nonCodeRanges(source: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  const templateDepths: number[] = []; // brace depth at which each open `${` resumes its template
+  let depth = 0;
+  let i = 0;
+  const n = source.length;
+  const readTemplate = (from: number): number => {
+    // from: just after the opening backtick or a closing `}` of `${…}`
+    let j = from;
+    while (j < n) {
+      const c = source[j]!;
+      if (c === "\\") { j += 2; continue; }
+      if (c === "`") { ranges.push([from, j + 1]); return j + 1; }
+      if (c === "$" && source[j + 1] === "{") { ranges.push([from, j]); templateDepths.push(depth); depth++; return j + 2; }
+      j++;
+    }
+    ranges.push([from, n]);
+    return n;
+  };
+  while (i < n) {
+    const c = source[i]!;
+    const next = source[i + 1];
+    if (c === "/" && next === "/") {
+      const end = source.indexOf("\n", i);
+      const to = end === -1 ? n : end;
+      ranges.push([i, to]);
+      i = to;
+    } else if (c === "/" && next === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const to = end === -1 ? n : end + 2;
+      ranges.push([i, to]);
+      i = to;
+    } else if (c === "/" && regexMayStart(source, i)) {
+      const end = regexEnd(source, i);
+      if (end === -1) {
+        i++; // no closing `/` on the line: a division after all
+      } else {
+        ranges.push([i, end]);
+        i = end;
+      }
+    } else if (c === "'" || c === '"') {
+      let j = i + 1;
+      while (j < n && source[j] !== c && source[j] !== "\n") j += source[j] === "\\" ? 2 : 1;
+      ranges.push([i, Math.min(j + 1, n)]);
+      i = j + 1;
+    } else if (c === "`") {
+      i = readTemplate(i + 1);
+    } else if (c === "{") {
+      depth++;
+      i++;
+    } else if (c === "}") {
+      depth--;
+      if (templateDepths.length > 0 && depth === templateDepths[templateDepths.length - 1]) {
+        templateDepths.pop();
+        i = readTemplate(i + 1);
+      } else {
+        i++;
+      }
+    } else {
+      i++;
+    }
+  }
+  return ranges;
+}
+
+// Not `<` / `>` (a JSX tag's `</p>`), and `+` / `-` only when not doubled (`i++ / 2` divides).
+const REGEX_AFTER_CHARS = new Set([..."(,=:[!&|?{};+-*%~^"]);
+const REGEX_AFTER_WORDS = new Set(["return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await"]);
+
+/** True when a `/` at `at` (not `//` or a block comment) starts a regex literal rather than a division. */
+function regexMayStart(source: string, at: number): boolean {
+  let j = at - 1;
+  while (j >= 0 && /\s/.test(source[j]!)) j--;
+  if (j < 0) return true;
+  const p = source[j]!;
+  if ((p === "+" || p === "-") && source[j - 1] === p) return false;
+  if (REGEX_AFTER_CHARS.has(p)) return true;
+  if (!/[A-Za-z_$]/.test(p)) return false;
+  let k = j;
+  while (k >= 0 && /[A-Za-z0-9_$]/.test(source[k]!)) k--;
+  return REGEX_AFTER_WORDS.has(source.slice(k + 1, j + 1));
+}
+
+/** End (exclusive) of the regex literal starting at `at`, or -1 when no closing `/` on its line. */
+function regexEnd(source: string, at: number): number {
+  let inClass = false;
+  for (let j = at + 1; j < source.length; j++) {
+    const c = source[j]!;
+    if (c === "\n") return -1;
+    if (c === "\\") { j++; continue; }
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) return j + 1;
+  }
+  return -1;
 }
 
 /**

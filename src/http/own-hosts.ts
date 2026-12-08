@@ -54,9 +54,16 @@ export function isOwnHost(host: string | null | undefined): boolean {
   }
 }
 
-/** A host this app answered a request on (its Host or X-Forwarded-Host, with or without a port). */
+/**
+ * A host this app answered a request on (its Host or X-Forwarded-Host, with or without a port),
+ * learned only on Vercel, which routes by Host (a request reaching the app came for one of its
+ * own domains). Self-hosted, Host is whatever a client sends: a request with `Host:
+ * api.stripe.com` would make the app's calls to Stripe carry the header. The app's own settings
+ * (VERCEL_URL, APP_URL, …) and `correlationHosts` name its hosts in any case.
+ */
 export function noteOwnHost(hostHeader: string | null | undefined): void {
   try {
+    if (typeof process === "undefined" || process.env?.VERCEL !== "1") return;
     // The last value of a forwarded list, as Rack 3 reads it (the one the nearest proxy set).
     const values = String(hostHeader ?? "").split(",");
     const name = normalize(stripPort(values[values.length - 1] ?? ""));

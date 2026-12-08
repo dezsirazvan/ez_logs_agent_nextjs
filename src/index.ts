@@ -24,9 +24,11 @@ import {
   unpatchGlobalFetch,
 } from "./http/outgoing-fetch.js";
 import { patchPgClient } from "./triggers/patch-pg.js";
+import { isServerless } from "./pipeline/serverless.js";
 import {
   auditLogInstalled,
   checkAuditLogAccess,
+  checkStatementTagSupport,
   detectTriggerTrackedTables,
 } from "./triggers/reader.js";
 import { logger } from "./logger.js";
@@ -116,60 +118,73 @@ export function _resetStartupAnnouncementForTests(): void {
   delete (globalThis as Record<symbol, unknown>)[STARTUP_ANNOUNCED_KEY];
 }
 
+function initCapture(options: InitOptions): void {
+  const config = configuration();
+  config.apply(options);
+  if (options.logLevel) setLogLevel(options.logLevel);
+
+  warnIfInsecureServerUrl(config.serverUrl, config.allowInsecureTransport);
+  announceStartup(config.serverUrl, config.projectToken);
+
+  flushScheduler.start();
+  if (config.patchGlobalFetch) patchGlobalFetch();
+  if (config.captureOutbound) installOutboundCapture();
+
+  // Auto-wire the trigger path. Detection cascade:
+  //   1. `options.databaseUrl` (explicit)
+  //   2. Conventional environment variables (`DATABASE_URL`,
+  //      `POSTGRES_URL`, `SUPABASE_DB_URL`, etc.)
+  //   3. Nothing — Phase 4 adapters remain the active capture path.
+  // Each step also respects explicit `databaseReader` /
+  // `patchDatabaseClient` overrides.
+  const resolvedDbUrl =
+    options.databaseUrl ?? detectDatabaseUrlFromEnv();
+  if (resolvedDbUrl && !options.databaseReader) {
+    autoWireTriggerPathFromDatabaseUrl(
+      { ...options, databaseUrl: resolvedDbUrl },
+    ).catch((err: unknown) => {
+      // Never throw out of init — degrade silently to "no trigger
+      // path." The Phase 4 adapters keep working as a fallback.
+      // Logged at debug for diagnosability.
+      // eslint-disable-next-line no-console
+      if (process.env.NODE_ENV !== "production") {
+        console.warn(
+          `[ezlogs] auto-wire from databaseUrl failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    });
+  } else if (options.patchDatabaseClient) {
+    // Customer chose the manual route — pass them through to the
+    // patcher with their own pg module reference.
+    patchPgClient(
+      options.patchDatabaseClient as Parameters<typeof patchPgClient>[0],
+    );
+  }
+
+  // Self-check + detection for the synchronous path (manual
+  // `databaseReader: …` users). The async auto-wire path does its
+  // own; `config.databaseReader` is still null here for those users.
+  applyDatabaseReaderDefaults();
+
+  installBeforeExitHook();
+  initialized = true;
+}
+
 export const ezlogs = {
   init(options: InitOptions): void {
-    const config = configuration();
-    config.apply(options);
-    if (options.logLevel) setLogLevel(options.logLevel);
-
-    warnIfInsecureServerUrl(config.serverUrl, config.allowInsecureTransport);
-    announceStartup(config.serverUrl, config.projectToken);
-
-    flushScheduler.start();
-    if (config.patchGlobalFetch) patchGlobalFetch();
-    if (config.captureOutbound) installOutboundCapture();
-
-    // Auto-wire the trigger path. Detection cascade:
-    //   1. `options.databaseUrl` (explicit)
-    //   2. Conventional environment variables (`DATABASE_URL`,
-    //      `POSTGRES_URL`, `SUPABASE_DB_URL`, etc.)
-    //   3. Nothing — Phase 4 adapters remain the active capture path.
-    // Each step also respects explicit `databaseReader` /
-    // `patchDatabaseClient` overrides.
-    const resolvedDbUrl =
-      options.databaseUrl ?? detectDatabaseUrlFromEnv();
-    if (resolvedDbUrl && !options.databaseReader) {
-      autoWireTriggerPathFromDatabaseUrl(
-        { ...options, databaseUrl: resolvedDbUrl },
-      ).catch((err: unknown) => {
-        // Never throw out of init — degrade silently to "no trigger
-        // path." The Phase 4 adapters keep working as a fallback.
-        // Logged at debug for diagnosability.
-        // eslint-disable-next-line no-console
-        if (process.env.NODE_ENV !== "production") {
-          console.warn(
-            `[ezlogs] auto-wire from databaseUrl failed: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        }
-      });
-    } else if (options.patchDatabaseClient) {
-      // Customer chose the manual route — pass them through to the
-      // patcher with their own pg module reference.
-      patchPgClient(
-        options.patchDatabaseClient as Parameters<typeof patchPgClient>[0],
+    // Never break the app's startup: a failure here leaves capture off
+    // (or partly on) and says so once.
+    try {
+      initCapture(options);
+    } catch (error) {
+      logger.error(
+        `init failed, capture is off: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
-
-    // Self-check + detection for the synchronous path (manual
-    // `databaseReader: …` users). The async auto-wire path does its
-    // own; `config.databaseReader` is still null here for those users.
-    applyDatabaseReaderDefaults();
-
-    installBeforeExitHook();
-    initialized = true;
   },
+
 
   /**
    * Drain the buffer and ship its contents now. Always call this before
@@ -262,7 +277,7 @@ async function autoWireTriggerPathFromDatabaseUrl(
   options: InitOptions,
 ): Promise<void> {
   const config = configuration();
-  let pg: { Pool: new (cfg: { connectionString: string; max?: number }) => unknown; Client: { prototype: { query: unknown } } };
+  let pg: { Pool: new (cfg: { connectionString: string; max?: number; statement_timeout?: number; connectionTimeoutMillis?: number; idleTimeoutMillis?: number; allowExitOnIdle?: boolean }) => unknown; Client: { prototype: { query: unknown } } };
   try {
     // `pg` is an optional peer dep — must not appear as a static
     // import in the agent's compiled bundle, or Next/Turbopack would
@@ -284,13 +299,29 @@ async function autoWireTriggerPathFromDatabaseUrl(
 
   // Build a Pool the agent owns; one per process is plenty for
   // end-of-request audit-log drains.
+  // A stuck query (a lock, a network black hole) ends on the server and
+  // never holds one of these connections for long.
+  // Serverless: each instance holds its own pool and a frozen instance never
+  // closes idle sockets, so keep one connection, closed soon after use.
+  const serverless = isServerless();
   const pool = new pg.Pool({
     connectionString: options.databaseUrl as string,
-    max: 4,
+    max: serverless ? 1 : 4,
+    idleTimeoutMillis: serverless ? 1_000 : 10_000,
+    allowExitOnIdle: true,
+    statement_timeout: 10_000,
+    connectionTimeoutMillis: 5_000,
   }) as {
     query: (sql: string, params: unknown[]) => Promise<unknown>;
     end?: () => Promise<void>;
+    on?: (event: string, fn: (error: unknown) => void) => void;
   };
+  // An idle connection's error (a database restart or failover, a pooler
+  // restart, a terminated backend) is emitted on the pool: without a
+  // listener Node throws it as an uncaught exception and the app exits.
+  pool.on?.("error", (error) => {
+    logger.debug(`audit-log pool: ${error instanceof Error ? error.message : String(error)}`);
+  });
   const reader: DatabaseReader = (sql, params) =>
     pool.query(sql, params as unknown[]);
 
@@ -313,6 +344,7 @@ async function autoWireTriggerPathFromDatabaseUrl(
   patchPgClient(pg as unknown as Parameters<typeof patchPgClient>[0]);
 
   void checkAuditLogAccess(reader);
+  void checkStatementTagSupport(reader);
   runTriggerTrackedTablesDetection();
 }
 
@@ -333,7 +365,10 @@ function applyDatabaseReaderDefaults(): void {
         warnAuditLogMissing();
         return;
       }
-      if (installed === true) void checkAuditLogAccess(reader);
+      if (installed === true) {
+        void checkAuditLogAccess(reader);
+        void checkStatementTagSupport(reader);
+      }
       runTriggerTrackedTablesDetection();
     })
     .catch(() => {});

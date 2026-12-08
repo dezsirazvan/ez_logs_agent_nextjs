@@ -58,3 +58,31 @@ export function _resetServerlessCacheForTests(): void {
   cachedFlag = null;
   override = null;
 }
+
+// While EZLogs is unreachable or refusing, a serverless request without waitUntil never waits
+// for a send that will fail: after a failed send, inline waits are skipped for a minute (the
+// send still starts, best effort) until a send succeeds again. Pinned to globalThis (one
+// state for every bundle copy).
+const TROUBLE_KEY = Symbol.for("ezlogs-nextjs:send-trouble-at");
+const TROUBLE_MS = 60_000;
+
+/** Record a send's result (the transport calls this). */
+export function noteSendResult(ok: boolean): void {
+  try {
+    const g = globalThis as unknown as Record<symbol, number | undefined>;
+    g[TROUBLE_KEY] = ok ? undefined : Date.now();
+  } catch {
+    // never disturb a send
+  }
+}
+
+/** True for a minute after a failed send, until one succeeds. */
+export function sendTrouble(): boolean {
+  const at = (globalThis as unknown as Record<symbol, number | undefined>)[TROUBLE_KEY];
+  return typeof at === "number" && Date.now() - at < TROUBLE_MS;
+}
+
+/** @internal test-only */
+export function _resetSendTroubleForTests(): void {
+  noteSendResult(true);
+}

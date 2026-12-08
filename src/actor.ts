@@ -86,6 +86,9 @@ export function runWithActorScope<R>(
  * carry the actor. Skipped when actorFromSupabase=false or when an
  * actor is already set (e.g. by the actorFromRequest hook).
  */
+/** Longest the request waits for Supabase Auth to name its person. */
+export const SUPABASE_ACTOR_DEADLINE_MS = 1_500;
+
 export async function maybeExtractSupabaseActor(): Promise<void> {
   const config = configuration();
   if (!config.actorFromSupabase) return;
@@ -99,7 +102,18 @@ export async function maybeExtractSupabaseActor(): Promise<void> {
     const mod = await import("./db/supabase.js");
     // The agent's own call: never recorded as the app's outside call.
     const { runInternal } = await import("./http/outbound-capture.js");
-    const actor = await runInternal(() => mod.tryExtractSupabaseActor());
+    // A slow or unreachable Supabase Auth never holds the response: past the
+    // deadline the action is recorded without a named actor. The lookup itself
+    // finishes on its own (its errors are swallowed).
+    const lookup = runInternal(() => mod.tryExtractSupabaseActor());
+    lookup.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const actor = await Promise.race([
+      lookup,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), SUPABASE_ACTOR_DEADLINE_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
     if (slot) slot.tried = true;
     if (actor) setActor(actor);
   } catch (error) {

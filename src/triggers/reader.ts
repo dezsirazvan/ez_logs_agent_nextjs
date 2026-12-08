@@ -38,12 +38,19 @@ import {
 } from "../db/shared.js";
 import {
   current as currentCorrelation,
+  currentScope,
   generate as generateCorrelation,
   runWithCorrelation,
+  runOutsideRequest,
 } from "../correlation.js";
 import { getCurrentActor, runWithActorScope } from "../actor.js";
 import { currentEmittedAuditIds } from "./emit-dedup.js";
+import { storedActor } from "./actor-tokens.js";
+import { makeAsyncContextCapture } from "../edge-fallback.js";
+import { bufferSize } from "../pipeline/buffer.js";
+import { configuration } from "../configuration.js";
 import type { SqlExecutor } from "./context.js";
+import type { ActorContext } from "../configuration.js";
 
 /**
  * Shape of one row returned by the audit-log query. Matches the
@@ -92,7 +99,14 @@ const ORPHAN_AGE = "5 minutes";
 const ORPHAN_AGE_MS = 5 * 60_000;
 /** Rows older than this are deleted without emitting (and never swept). */
 const PRUNE_AGE = "7 days";
-const SWEEP_BATCH = 100;
+const SWEEP_BATCH = 500;
+const SWEEP_MAX_BATCHES = 20;
+const SWEEP_BUDGET_MS = 2_000;
+// Like the Supabase install's outbox: rows waiting past this many are dropped,
+// oldest first, so the table can never grow without bound in the app's database.
+const MAX_WAITING_ROWS = 500_000;
+const CAP_BATCH = 10_000;
+const CAP_WARN_INTERVAL_MS = 60 * 60_000;
 // shortcut: prunes at most 2k rows per 10 min per process (~290k/day)
 // of expired rows; a bigger backlog takes longer to clear (it stays
 // invisible: never swept) and warns once. Raise it if that warning shows.
@@ -179,11 +193,7 @@ export async function readAuditRows(
       } catch (err) {
         if (!isPermissionDenied(err)) throw err;
         deleteDenied = true;
-        logger.warn(
-          "the database role used by the agent cannot DELETE from ezlogs_audit_log. " +
-            "Rows will not be cleaned up after they are sent; grant DELETE or schedule " +
-            "`DELETE FROM ezlogs_audit_log WHERE captured_at < now() - interval '7 days'`.",
-        );
+        warnDeleteDenied();
       }
     }
     const result = (await exec(
@@ -199,6 +209,14 @@ export async function readAuditRows(
   }
 }
 
+function warnDeleteDenied(): void {
+  logger.warn(
+    "the database role used by the agent cannot DELETE from ezlogs_audit_log. " +
+      "Rows will not be cleaned up after they are sent; grant DELETE or schedule " +
+      "`DELETE FROM ezlogs_audit_log WHERE captured_at < now() - interval '7 days'`.",
+  );
+}
+
 /**
  * Drain rows no request will claim: untagged rows, and tagged rows
  * older than ORPHAN_AGE. Each is emitted under its stored correlation
@@ -210,6 +228,23 @@ export async function readAuditRows(
  */
 export async function sweepAuditLog(exec: SqlExecutor): Promise<number> {
   if (deleteDenied) return 0;
+  // Batch after batch while rows wait, within a time budget: one batch per
+  // interval sent ~10 rows a second, and a busy app's untagged writes piled up.
+  const started = Date.now();
+  let total = 0;
+  for (let batch = 0; batch < SWEEP_MAX_BATCHES; batch++) {
+    // Never more than half the buffer: swept rows are deleted as they are read,
+    // so pushing out queued events (the buffer drops its oldest) would lose them.
+    if (bufferSize() + SWEEP_BATCH > configuration().bufferSize / 2) break;
+    const sent = await sweepOnce(exec);
+    total += sent;
+    if (sent < SWEEP_BATCH || Date.now() - started >= SWEEP_BUDGET_MS) break;
+  }
+  lastSweepFull = total >= SWEEP_BATCH * SWEEP_MAX_BATCHES;
+  return total;
+}
+
+async function sweepOnce(exec: SqlExecutor): Promise<number> {
   try {
     const rows = sortById(
       extractRows(
@@ -304,6 +339,31 @@ export async function auditLogInstalled(exec: SqlExecutor): Promise<boolean | nu
  * silently — even with GRANTs. Returns true when access looks blocked.
  * Errors are swallowed (returns false).
  */
+/**
+ * Whether the database's EZLogs install reads statement tags (0.4.31+: the pg patch
+ * tags statements instead of opening a transaction). An older install still records
+ * every change, but cannot tell which request made it: each then shows as its own
+ * action until `install-triggers` runs again. Says so once. Errors: assumed current.
+ */
+export async function checkStatementTagSupport(exec: SqlExecutor): Promise<boolean> {
+  try {
+    const rows = extractRows(
+      (await exec(`SELECT to_regprocedure('public.ezlogs_statement_tag()') IS NOT NULL AS ok`, [])) as ExecResult,
+    );
+    const ok = (rows[0] as { ok?: unknown } | undefined)?.ok;
+    if (ok === false) {
+      logger.warn(
+        "this database's EZLogs triggers were installed by an older version: database changes are " +
+          "recorded but not linked to the request that made them. Run `npx ezlogs-nextjs install-triggers` again.",
+      );
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
+}
+
 export async function checkAuditLogAccess(exec: SqlExecutor): Promise<boolean> {
   try {
     const rows = extractRows(
@@ -396,17 +456,14 @@ export function emitAuditRows(rows: ReadonlyArray<AuditRow>): void {
 }
 
 /**
- * Emit a row as the actor its writer stored, never the claiming
- * scope's: several scopes can share a correlation id (a job, workflow
- * steps, an inbound header), and a claim takes every row with that id.
- * The claimer's actor only adds its label / kind when it is the same
- * id. A row with no stored actor gets none (who wrote it is unknown).
+ * Emit a row as the actor its writer stored (an opaque token resolved by
+ * actor-tokens.ts, or a plain id), never the claiming scope's: several
+ * scopes can share a correlation id (a job, workflow steps, an inbound
+ * header), and a claim takes every row with that id. A row with no
+ * stored actor gets none (who wrote it is unknown).
  */
 function emitWithRowActor(row: AuditRow): void {
-  const stored = row.actor_id || null;
-  const claimer = getCurrentActor();
-  const actor = stored ? (claimer?.id === stored ? claimer : { id: stored }) : null;
-  runWithActorScope(() => emitOne(row), actor);
+  runWithActorScope(() => emitOne(row), storedActor(row.actor_id, getCurrentActor()));
 }
 
 /**
@@ -453,6 +510,249 @@ export function flushAuditLog(
   return work;
 }
 
+// ── Requests' rows: one claim for many requests ─────────────────────────────
+//
+// A request claims its rows only when it made a tagged write (noteTaggedWrite: a
+// database client the agent tags ran a write under its correlation id); a request
+// that only read, or touched no database, costs the database nothing. The claims of
+// all requests go through one query at a time (`DELETE … WHERE correlation_id =
+// ANY($1)`), never one query per request: under load, per-request claims queued on
+// the reader's small pool without bound, each holding its request alive (memory grew
+// until the process died). Pending claims are bounded; a request past the bound
+// leaves its rows to the sweep, which sends them under their own correlation id
+// (ORPHAN_AGE later), never on another request.
+
+/**
+ * The request and job scopes (correlation.ts CorrelationScope objects) that made a
+ * tagged write and have not claimed it yet. Keyed by the scope, never by its id:
+ * several scopes can share one id (an inbound header, a job and its request), and one
+ * scope's claim must not consume another's mark while its write is still in flight.
+ * A WeakSet: a finished scope is forgotten with it. Pinned to globalThis: the Prisma
+ * and postgres.js entry points ("ezlogs-nextjs/prisma", "ezlogs-nextjs/postgres") are
+ * separate bundles with their own copy of this module.
+ */
+const TAGGED_SCOPES_KEY = Symbol.for("ezlogs-nextjs:tagged-scopes");
+const taggedScopes: WeakSet<object> = ((globalThis as Record<symbol, unknown>)[TAGGED_SCOPES_KEY] ??=
+  new WeakSet<object>()) as WeakSet<object>;
+/** Requests waiting for the next claim, with the actor each one ran as (for its label and kind). */
+const pendingClaims = new Map<string, ActorContext | null>();
+const PENDING_CLAIMS_MAX = 2_000;
+const CLAIM_BATCH = 200;
+/** Serverless: a request waits (through waitUntil) for the claim that covers it. */
+const claimWaiters = new Map<string, Array<() => void>>();
+let claimRun: Promise<void> | null = null;
+/** The newest request that wrote nothing tagged: the untagged-writes self-check's window. */
+let untaggedCandidate: { id: string; since: Date | null } | null = null;
+/** Without DELETE (SELECT fallback) a row can be read again: the ids already sent. */
+const emittedRowIds = new Set<string>();
+const EMITTED_ROW_IDS_MAX = 10_000;
+
+/** A tagging client ran a write in the current request or job scope. Never throws. */
+export function noteTaggedWrite(correlationId?: string | null): void {
+  try {
+    const scope = currentScope();
+    if (!scope || (correlationId && scope.id !== correlationId)) return;
+    taggedScopes.add(scope);
+  } catch {
+    // never disturb the write
+  }
+}
+
+/**
+ * End of a request: queue its rows for the next claim when it made a tagged write.
+ * Returns at once; the returned promise settles when the claim that covers this
+ * request has emitted (for serverless, which must keep the function alive until then),
+ * or at once when there is nothing to claim. Never rejects.
+ */
+export function claimRequestRows(
+  exec: SqlExecutor | null | undefined,
+  options: { since?: Date | null } = {},
+): Promise<void> {
+  try {
+    if (!exec) return Promise.resolve();
+    const id = currentCorrelation();
+    if (!id) return Promise.resolve();
+    lastRequestFlushAt = Date.now();
+    startMaintenance(exec); // throttled inside (maintainAuditLog)
+    const scope = currentScope();
+    if (!scope || !taggedScopes.delete(scope)) {
+      // A job's start bounds the self-check's window (its id may be its request's, older).
+      untaggedCandidate = { id, since: options.since ?? null };
+      return Promise.resolve();
+    }
+    if (!pendingClaims.has(id)) {
+      if (pendingClaims.size >= PENDING_CLAIMS_MAX) return Promise.resolve(); // the sweep sends them
+      pendingClaims.set(id, getCurrentActor());
+    }
+    const waited = new Promise<void>((resolve) => {
+      const list = claimWaiters.get(id) ?? [];
+      list.push(resolve);
+      claimWaiters.set(id, list);
+    });
+    startClaims(exec);
+    return waited;
+  } catch {
+    return Promise.resolve();
+  }
+}
+
+// The agent's own background work runs outside any request: from a context taken
+// when this module loaded (no request yet), then with correlation, actor and the
+// excluded flag cleared. It never tags its own queries as a request's (the pg patch
+// reads the correlation), and never keeps a request's state alive while it runs.
+const captureRoot = makeAsyncContextCapture();
+const runAtRoot: (<R>(fn: () => R) => R) | null = captureRoot ? captureRoot() : null;
+function detached<R>(fn: () => R): R {
+  const outside = () => runOutsideRequest(fn);
+  return runAtRoot ? runAtRoot(outside) : outside();
+}
+
+/** Longest a claim or maintenance query holds the loop: a stuck one is left to finish on its own. */
+const CLAIM_TIMEOUT_MS = 10_000;
+let maintenanceRun: Promise<void> | null = null;
+
+function startClaims(exec: SqlExecutor): void {
+  if (claimRun || pendingClaims.size === 0) return;
+  const run = detached(() => runClaims(exec))
+    .catch((e) => logger.debug(`audit claim failed: ${e instanceof Error ? e.message : String(e)}`))
+    .finally(() => {
+      if (claimRun === run) claimRun = null;
+      // Ids queued while the last query ran: claim them too.
+      if (pendingClaims.size > 0) startClaims(exec);
+    });
+  claimRun = run;
+  trackInFlight(run);
+}
+
+/**
+ * Untagged-writes self-check, prune, sweep and the row cap, one at a time and never
+ * in the claim loop: claims never wait behind a sweep. Tracked like a claim: a send,
+ * a serverless flush (through waitUntil) and a shutdown wait for it (bounded), so rows
+ * a sweep took from the table are emitted before the process freezes or ends.
+ */
+function startMaintenance(exec: SqlExecutor): void {
+  if (maintenanceRun) return;
+  const run = detached(async () => {
+    const candidate = untaggedCandidate;
+    untaggedCandidate = null;
+    if (candidate) await withTimeout(checkUntaggedWrites(exec, candidate.id, candidate.since));
+    await withTimeout(maintainAuditLog(exec));
+  })
+    .catch((e) => logger.debug(`audit maintenance failed: ${e instanceof Error ? e.message : String(e)}`))
+    .finally(() => {
+      if (maintenanceRun === run) maintenanceRun = null;
+    });
+  maintenanceRun = run;
+  trackInFlight(run);
+}
+
+/** Settles with `work` or after CLAIM_TIMEOUT_MS, whichever comes first; `work` itself keeps running. */
+function withTimeout(work: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work.then(() => undefined, () => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        logger.debug(`audit-log query still running after ${CLAIM_TIMEOUT_MS} ms: not waiting for it`);
+        resolve();
+      }, CLAIM_TIMEOUT_MS);
+      (timer as { unref?: () => void }).unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+function trackInFlight(work: Promise<void>): void {
+  inFlightFlushes.add(work);
+  const done = () => inFlightFlushes.delete(work);
+  void work.then(done, done);
+  const forget = setTimeout(done, IN_FLIGHT_MAX_MS);
+  (forget as { unref?: () => void }).unref?.();
+  void work.then(() => clearTimeout(forget), () => clearTimeout(forget));
+}
+
+async function runClaims(exec: SqlExecutor): Promise<void> {
+  while (pendingClaims.size > 0) {
+    const batch = [...pendingClaims].slice(0, CLAIM_BATCH);
+    for (const [id] of batch) pendingClaims.delete(id);
+    const actors = new Map(batch);
+    try {
+      // A claim that outlives the timeout still emits its rows when it returns
+      // (they were claimed); the loop just stops waiting for it.
+      let full = false;
+      await withTimeout(claimAndEmit(exec, actors).then((n) => (full = n >= CLAIM_ROW_LIMIT)));
+      // A bulk write: more rows wait. Claim them in the next batches while the
+      // buffer has room; past that the sweep sends them, under the same id.
+      if (full && !deleteDenied && bufferSize() + CLAIM_ROW_LIMIT <= configuration().bufferSize / 2) {
+        for (const [id, actor] of batch) if (!pendingClaims.has(id)) pendingClaims.set(id, actor);
+      }
+    } finally {
+      for (const [id] of batch) {
+        for (const resolve of claimWaiters.get(id) ?? []) resolve();
+        claimWaiters.delete(id);
+      }
+    }
+  }
+}
+
+/** Rows one claim query returns at most: a bulk write never comes back in one result. */
+const CLAIM_ROW_LIMIT = 1_000;
+
+/** Claims and emits one batch; returns how many rows the query returned. */
+async function claimAndEmit(exec: SqlExecutor, actors: Map<string, ActorContext | null>): Promise<number> {
+  const rows = await claimRows(exec, [...actors.keys()]);
+  await loadTableMeta(exec, rows);
+  for (const row of rows) {
+    if (!row.correlation_id) continue;
+    if (row.id !== "") {
+      if (emittedRowIds.has(row.id)) continue;
+      if (deleteDenied) rememberEmitted(row.id);
+    }
+    const actor = storedActor(row.actor_id, actors.get(row.correlation_id) ?? null);
+    runWithCorrelation(row.correlation_id, () => runWithActorScope(() => emitOne(row), actor));
+  }
+  if (rows.length > 0) taggedRowSeen = true;
+  return rows.length;
+}
+
+function rememberEmitted(rowId: string): void {
+  if (emittedRowIds.size >= EMITTED_ROW_IDS_MAX) {
+    const oldest = emittedRowIds.values().next().value;
+    if (oldest !== undefined) emittedRowIds.delete(oldest);
+  }
+  emittedRowIds.add(rowId);
+}
+
+/** Claim (delete + return) the rows of these correlation ids, oldest first; SELECT without DELETE. */
+async function claimRows(exec: SqlExecutor, ids: string[]): Promise<AuditRow[]> {
+  if (!deleteDenied) {
+    try {
+      return sortById(
+        extractRows(
+          (await exec(
+            `DELETE FROM ezlogs_audit_log
+              WHERE id IN (SELECT id FROM ezlogs_audit_log WHERE correlation_id = ANY($1)
+                            ORDER BY id LIMIT ${CLAIM_ROW_LIMIT} FOR UPDATE SKIP LOCKED)
+             RETURNING ${COLUMNS}`,
+            [ids],
+          )) as ExecResult,
+        ).map(normalizeAuditRow),
+      );
+    } catch (err) {
+      if (!isPermissionDenied(err)) throw err;
+      deleteDenied = true;
+      warnDeleteDenied();
+    }
+  }
+  return sortById(
+    extractRows(
+      (await exec(
+        `SELECT ${COLUMNS} FROM ezlogs_audit_log WHERE correlation_id = ANY($1) ORDER BY id LIMIT ${CLAIM_ROW_LIMIT}`,
+        [ids],
+      )) as ExecResult,
+    ).map(normalizeAuditRow),
+  );
+}
+
 async function readAndEmit(
   exec: SqlExecutor | null | undefined,
   options: { since?: Date | null },
@@ -461,7 +761,11 @@ async function readAndEmit(
   const correlationId = currentCorrelation();
   if (!correlationId) return;
   lastRequestFlushAt = Date.now();
-  const rows = await readAuditRows(exec, correlationId, options.since ?? null);
+  const read = await readAuditRows(exec, correlationId, options.since ?? null);
+  // Without DELETE a row is read again by every claim: one record of what was sent,
+  // shared with the batched claims (claimAndEmit).
+  const rows = deleteDenied ? read.filter((row) => row.id === "" || !emittedRowIds.has(row.id)) : read;
+  if (deleteDenied) for (const row of rows) if (row.id !== "") rememberEmitted(row.id);
   await loadTableMeta(exec, rows);
   emitFresh(rows);
   if (rows.length > 0) taggedRowSeen = true;
@@ -495,6 +799,63 @@ export async function maintainAuditLog(exec: SqlExecutor): Promise<void> {
   if (now - lastSweepAt >= SWEEP_INTERVAL_MS) {
     lastSweepAt = now;
     await sweepAuditLog(exec);
+    // The cap is read by count (an index scan up to MAX_WAITING_ROWS entries): with the
+    // prune, or at once when the sweep could not keep up.
+    if (lastSweepFull || now - lastCapCheckAt >= PRUNE_INTERVAL_MS) {
+      lastCapCheckAt = now;
+      await enforceRowCap(exec);
+    }
+  }
+}
+
+let lastSweepFull = false;
+let lastCapCheckAt = 0;
+
+let lastCapWarnAt = 0;
+
+/**
+ * Past MAX_WAITING_ROWS waiting rows (EZLogs could not keep up, or the app wrote
+ * while no request ran for days), drop the oldest, never the newest: the table is
+ * in the app's own database and must stay bounded. Two index-only reads of the
+ * primary key when under the cap. Errors swallowed.
+ */
+export async function enforceRowCap(exec: SqlExecutor): Promise<number> {
+  if (deleteDenied) return 0;
+  try {
+    // The id of the newest row past the cap, by count (ids skip: rolled-back inserts,
+    // rows already claimed). Null while fewer rows wait.
+    const found = extractRows(
+      (await exec(`SELECT id FROM ezlogs_audit_log ORDER BY id DESC OFFSET ${MAX_WAITING_ROWS} LIMIT 1`, [])) as ExecResult,
+    );
+    const floor = (found[0] as { id?: unknown } | undefined)?.id;
+    if (floor === undefined || floor === null) return 0;
+    let dropped = 0;
+    for (let batch = 0; batch < 10; batch++) {
+      const rows = extractRows(
+        (await exec(
+          `WITH dropped AS (
+             DELETE FROM ezlogs_audit_log
+              WHERE id IN (SELECT id FROM ezlogs_audit_log WHERE id <= $1 ORDER BY id LIMIT ${CAP_BATCH})
+             RETURNING 1)
+           SELECT count(*)::int AS n FROM dropped`,
+          [String(floor)],
+        )) as ExecResult,
+      );
+      const n = Number((rows[0] as { n?: unknown } | undefined)?.n ?? 0);
+      dropped += n;
+      if (n < CAP_BATCH) break;
+    }
+    if (dropped > 0 && Date.now() - lastCapWarnAt >= CAP_WARN_INTERVAL_MS) {
+      lastCapWarnAt = Date.now();
+      logger.warn(
+        `ezlogs_audit_log held more than ${MAX_WAITING_ROWS} unsent rows: dropped the ${dropped} oldest. ` +
+          "EZLogs could not keep up with this app's writes, or they were made while no request ran.",
+      );
+    }
+    return dropped;
+  } catch (err) {
+    logger.debug(`enforceRowCap failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
   }
 }
 
@@ -568,9 +929,18 @@ export function _resetAuditReaderForTests(): void {
   lastSweepAt = 0;
   lastPruneAt = 0;
   pruneBacklogWarned = false;
+  lastCapWarnAt = 0;
+  lastSweepFull = false;
+  lastCapCheckAt = 0;
   lastRequestFlushAt = 0;
   deleteDenied = false;
   txCorrelation.clear();
+  pendingClaims.clear();
+  claimWaiters.clear();
+  claimRun = null;
+  maintenanceRun = null;
+  untaggedCandidate = null;
+  emittedRowIds.clear();
   tableMeta.clear();
   metaRetryAt = 0;
 }
@@ -714,6 +1084,25 @@ function sortById(rows: AuditRow[]): AuditRow[] {
 function emitOne(row: AuditRow): void {
   const op = mapOp(row.op);
   if (!op) return;
+
+  // Rows past a transaction's budget, recorded by the statement trigger as one
+  // change with their count (ezlogs_audit_overflow): a bulk step, the shape a
+  // Prisma updateMany already sends.
+  const bulk = (coerceJsonb(row.new_row) as { ezlogs_bulk?: { row_count?: unknown } } | null)?.ezlogs_bulk;
+  if (bulk && typeof bulk === "object") {
+    const count = Number(bulk.row_count);
+    if (Number.isFinite(count) && count > 0) {
+      emitDbEvent({
+        modelClass: row.table_name,
+        operation: op,
+        resourceId: null,
+        rowCount: count,
+        timestamp: row.captured_at ?? null,
+        _fromTrigger: true,
+      });
+    }
+    return;
+  }
 
   const naive = tableMeta.get(row.table_name)?.naiveTimestamps ?? null;
   const oldRow = withUtcTimestamps(coerceJsonb(row.old_row), naive);

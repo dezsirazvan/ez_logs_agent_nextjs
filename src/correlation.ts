@@ -81,6 +81,8 @@ interface CorrelationScope {
    * so the server says a call under the run that made it (the same execution, never time).
    */
   jobRun?: string;
+  /** The opaque token this scope's statements name their actor by (triggers/actor-tokens.ts). */
+  actorToken?: { actorId: string; token: string };
 }
 const storage = createScopedStorage<CorrelationScope>(
   Symbol.for("ezlogs-nextjs:correlation-storage"),
@@ -326,6 +328,17 @@ export function runWithCorrelation<R>(
   const scope: CorrelationScope = { id: correlationId, expiresAt: Infinity };
   if (options.jobRun) scope.jobRun = randomHexBytes(8);
   return storage.run(scope, () => runWithActorScope(callback));
+}
+
+/**
+ * Run with no request around it: no correlation, no actor, not excluded. For the
+ * agent's own background work (claiming audit rows), so it never tags its own
+ * queries as a request's and never reads a request's state.
+ */
+export function runOutsideRequest<R>(callback: () => R): R {
+  return storage.run(null as unknown as CorrelationScope, () =>
+    excludedStorage.run(null as unknown as ExcludedScope, () => runWithActorScope(callback)),
+  );
 }
 
 /** The id of the job run this code executes in, else null (a request, no scope, or a run whose scope ended). */

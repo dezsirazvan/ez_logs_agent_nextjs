@@ -116,15 +116,39 @@ export function build(input: BuildInput): Event {
 const MAX_STRING = 4_096;
 
 /** Strings over 4 KB keep their start and say how long they were, then are value-shape masked, keys too (scrubSecretsInText; same rules as the Rails agent); anything deeper than 8 levels becomes "[Object]". */
+/** At most this many keys per object (a body or a row with thousands stays a bounded event). */
+const MAX_KEYS = 500;
+
 export function capStrings(value: unknown, depth = 0): unknown {
   if (typeof value === "string") {
     return scrubSecretsInText(value.length > MAX_STRING ? `${value.slice(0, MAX_STRING)}… [${value.length} characters]` : value);
   }
-  if (value === null || typeof value !== "object" || value instanceof Date) return value;
+  // JSON can't carry these as they are: a BigInt throws (the whole post would be lost), NaN and
+  // Infinity become null. Sent as text, as the Rails agent does.
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number") return Number.isFinite(value) ? value : String(value);
+  if (value === null || typeof value !== "object") return typeof value === "function" || typeof value === "symbol" ? "[Object]" : value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
   if (depth > 8) return "[Object]"; // never sent unmasked
   if (Array.isArray(value)) return value.map((v) => capStrings(v, depth + 1));
+  // Only plain data objects: a class instance (a client, a stream, a Buffer) is never serialized as it is.
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    const json = (value as { toJSON?: unknown }).toJSON;
+    return typeof json === "function" && (value as { constructor?: { name?: string } }).constructor?.name === "Decimal"
+      ? String(value) // Prisma's Decimal: its value, as text
+      : "[Object]";
+  }
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[uniqueKey(out, scrubSecretsInText(k))] = capStrings(v, depth + 1);
+  const counts = new Map<string, number>();
+  const entries = Object.entries(value as Record<string, unknown>);
+  for (const [k, v] of entries) {
+    if (Object.keys(out).length >= MAX_KEYS) {
+      out[`[${entries.length - MAX_KEYS} more]`] = "[Object]";
+      break;
+    }
+    out[uniqueKey(out, scrubSecretsInText(k), counts)] = capStrings(v, depth + 1);
+  }
   return out;
 }
 
