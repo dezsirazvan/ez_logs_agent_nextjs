@@ -812,20 +812,57 @@ let lastSweepFull = false;
 let lastCapCheckAt = 0;
 
 let lastCapWarnAt = 0;
+const SIZE_CAP_INTERVAL_MS = 60 * 60_000;
+let sizeCap = 0;
+let sizeCapAt = 0;
 
 /**
- * Past MAX_WAITING_ROWS waiting rows (EZLogs could not keep up, or the app wrote
- * while no request ran for days), drop the oldest, never the newest: the table is
- * in the app's own database and must stay bounded. Two index-only reads of the
- * primary key when under the cap. Errors swallowed.
+ * Past MAX_WAITING_ROWS waiting rows, or past the size cap (EZLogs could not keep up, or the
+ * app wrote while no request ran for days), drop the oldest, never the newest: the table is in
+ * the app's own database and must stay bounded. The size cap is the Supabase install's: 5% of
+ * the database, between 10 MB and 50 MB, against the waiting rows' size (their count times the
+ * newest 100 rows' average), never the table's size on disk, which a drained backlog leaves
+ * high; past it, the oldest go until half the cap is left. Index-only reads when under both
+ * caps. Errors swallowed.
  */
 export async function enforceRowCap(exec: SqlExecutor): Promise<number> {
   if (deleteDenied) return 0;
   try {
-    // The id of the newest row past the cap, by count (ids skip: rolled-back inserts,
+    let keep = MAX_WAITING_ROWS;
+    // The cap reads the database's size (a walk of its files): once an hour.
+    const capSql =
+      Date.now() - sizeCapAt >= SIZE_CAP_INTERVAL_MS
+        ? "greatest(10485760, least(52428800, pg_database_size(current_database()) / 20))::float8"
+        : "NULL::float8";
+    let size: { live?: unknown; avg_bytes?: unknown; disk?: unknown; cap?: unknown } | undefined;
+    try {
+      size = extractRows(
+        (await exec(
+          `SELECT (SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = to_regclass('ezlogs_audit_log'))::float8 AS live,
+                  (SELECT avg(pg_column_size(a.*)) FROM (SELECT * FROM ezlogs_audit_log ORDER BY id DESC LIMIT 100) a)::float8 AS avg_bytes,
+                  pg_total_relation_size(to_regclass('ezlogs_audit_log'))::float8 AS disk,
+                  ${capSql} AS cap`,
+          [],
+        )) as ExecResult,
+      )[0] as typeof size;
+    } catch {
+      size = undefined; // the size can't be read here: the count cap still applies
+    }
+    if (Number(size?.cap) > 0) {
+      sizeCap = Number(size!.cap);
+      sizeCapAt = Date.now();
+    }
+    const live = Number(size?.live ?? 0);
+    const avg = Number(size?.avg_bytes ?? 0);
+    const disk = Number(size?.disk ?? 0);
+    const cap = sizeCap;
+    // Over the cap by the estimate and on disk (the table's size bounds its rows': an estimate
+    // swollen by a few recent large rows drops nothing).
+    if (live > 0 && avg > 0 && cap > 0 && live * avg > cap && disk > cap) keep = Math.min(keep, Math.floor(cap / 2 / avg));
+    // The id of the newest row past what is kept, by count (ids skip: rolled-back inserts,
     // rows already claimed). Null while fewer rows wait.
     const found = extractRows(
-      (await exec(`SELECT id FROM ezlogs_audit_log ORDER BY id DESC OFFSET ${MAX_WAITING_ROWS} LIMIT 1`, [])) as ExecResult,
+      (await exec(`SELECT id FROM ezlogs_audit_log ORDER BY id DESC OFFSET ${keep} LIMIT 1`, [])) as ExecResult,
     );
     const floor = (found[0] as { id?: unknown } | undefined)?.id;
     if (floor === undefined || floor === null) return 0;
@@ -848,8 +885,8 @@ export async function enforceRowCap(exec: SqlExecutor): Promise<number> {
     if (dropped > 0 && Date.now() - lastCapWarnAt >= CAP_WARN_INTERVAL_MS) {
       lastCapWarnAt = Date.now();
       logger.warn(
-        `ezlogs_audit_log held more than ${MAX_WAITING_ROWS} unsent rows: dropped the ${dropped} oldest. ` +
-          "EZLogs could not keep up with this app's writes, or they were made while no request ran.",
+        `ezlogs_audit_log held more unsent rows than it may keep (${MAX_WAITING_ROWS} rows or ${Math.round(cap / 1048576) || 50} MB): ` +
+          `dropped the ${dropped} oldest. EZLogs could not keep up with this app's writes, or they were made while no request ran.`,
       );
     }
     return dropped;
@@ -930,6 +967,8 @@ export function _resetAuditReaderForTests(): void {
   lastPruneAt = 0;
   pruneBacklogWarned = false;
   lastCapWarnAt = 0;
+  sizeCap = 0;
+  sizeCapAt = 0;
   lastSweepFull = false;
   lastCapCheckAt = 0;
   lastRequestFlushAt = 0;

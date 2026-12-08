@@ -99,10 +99,11 @@ Auth there is nothing to add. Otherwise add one line to `ezlogs.init`:
 | Auth.js (NextAuth v5) | `actorFromRequest: authJsActor({ auth })` (your `auth` from `auth.ts`) |
 | NextAuth v4 | `actorFromRequest: nextAuthActor({ authOptions })` |
 | Clerk | `actorFromRequest: clerkActor()` |
+| Better Auth | `actorFromRequest: betterAuthActor({ auth })` (your `auth` from `betterAuth({ … })`) |
 | Your own session or JWT | a small function, see [docs/auth.md](./docs/auth.md) |
 
 ```ts
-import { authJsActor } from "ezlogs-nextjs/actors"; // or nextAuthActor / clerkActor
+import { authJsActor } from "ezlogs-nextjs/actors"; // or nextAuthActor / clerkActor / betterAuthActor
 ```
 
 Import your own `auth` / `authOptions` inside the `nodejs` branch, with
@@ -350,8 +351,11 @@ and resolves after COMMIT. Inside your own `sql.begin` / Drizzle
 `db.transaction`, the setting is applied once at the start. Reads,
 cursors, `sql.file`, COPY and `sql.reserve()` connections are not
 tagged: those writes show up as their own actions. Each tagged write
-is its own transaction (4 round trips instead of 1), so write latency
-grows with your database round-trip time.
+is its own transaction on an idle pooled connection: BEGIN, the setting
+and your write sent together, then COMMIT (2 round trips instead of 1;
+postgres.js 3.4+, earlier versions 4). When no connection is idle within
+50 ms (a busy pool), the write runs as it would without the agent and is
+recorded without its request (partial, never another request's).
 
 </details>
 
@@ -539,13 +543,22 @@ The agent is designed to be **invisible** to your application, whatever its size
   audit trigger takes no subtransaction id; its own errors are caught (the row is skipped, your write goes
   on), and while `ezlogs_audit_log` is locked (VACUUM FULL, an index build) it skips the row instead of
   waiting. Its one insert can fail only where your own write would (a full disk). A transaction's first
-  10,000 rows are recorded one by one, the rest as one bulk change with its count.
+  10 MB of rows (at most 10,000) are recorded one by one, the rest as one bulk change with its count. A
+  value over 8 KB (a large JSON document, a file) is stored as its size, never copied into
+  `ezlogs_audit_log`, and a row image stays under 40 KB, as on the Supabase install.
 - **Bounded**: the event buffer (10,000, oldest dropped first), bodies read (64 KB requests, 32 KB GraphQL
   answers, 16 KB error bodies), rows claimed per query (1,000), rows waiting in `ezlogs_audit_log`
-  (500,000), the agent's own database connections (4; 1 on serverless), log lines (a repeated warning once a
+  (500,000, and at most 5% of the database between 10 and 50 MB, as the Supabase install; past either the
+  oldest are dropped), the agent's own database connections (4; 1 on serverless), log lines (a repeated warning once a
   minute).
+- **Silent in tests**: under `NODE_ENV=test`, `ezlogs.init()` does nothing (no timer, no patches), so a test
+  run's records never reach EZLogs. Opt in with `captureInTest: true` or `EZLOGS_CAPTURE_IN_TEST=1`.
 - **Read-only by design**: the agent never writes back into your app. No webhooks, no quotas enforced from
   EZLogs settings, no MCP write-tools.
+- **Who is signed in, read only**: the actor hooks ask your auth library as your own pages do. `betterAuthActor`
+  never refreshes the session. With Auth.js / NextAuth **database** sessions, Auth.js itself extends a session's
+  expiry when it is read (at most once per `session.updateAge`, a day by default), the same keep-alive any page
+  of your app triggers; JWT sessions write nothing.
 
 What it adds to your app, so nothing surprises you:
 
@@ -554,8 +567,10 @@ What it adds to your app, so nothing surprises you:
 - `x-ezlogs-correlation-id` on responses of wrapped middleware, and `server-timing: ezlogs-view` on page
   loads when a project token is set.
 - Two keys in a job's payload, `ezlogs_correlation_id` and `ezlogs_actor` (BullMQ `job.data`, Inngest event
-  `data`, Trigger.dev payloads), so a job joins the request that queued it. A worker the agent wraps never
-  sees them; a consumer it doesn't wrap does (a strict schema on `job.data` should allow them).
+  `data`, Trigger.dev payloads, Supabase Queues messages), so a job joins the request that queued it. A
+  BullMQ worker the agent wraps and an Inngest v4 function never see them; Inngest v3 functions, Trigger.dev
+  tasks, Supabase Queues consumers and any consumer the agent doesn't wrap do (a strict schema on the
+  payload should allow them).
 - The database objects `install-triggers` creates: `public.ezlogs_audit_log`, its functions, and two triggers
   per tracked table (`ezlogs_audit`, `ezlogs_audit_bulk`). `SELECT ezlogs_untrack('table')` removes a
   table's triggers.

@@ -4,6 +4,7 @@
 //   import { clerkActor }    from "ezlogs-nextjs/actors";
 //   import { nextAuthActor } from "ezlogs-nextjs/actors";
 //   import { authJsActor }   from "ezlogs-nextjs/actors";
+//   import { betterAuthActor } from "ezlogs-nextjs/actors";
 //
 //   ezlogs.init({ actorFromRequest: clerkActor() });
 //
@@ -21,3 +22,5 @@ export { nextAuthActor } from "./next-auth.js";
 export type { NextAuthActorOptions } from "./next-auth.js";
 export { authJsActor } from "./auth-js.js";
 export type { AuthJsActorOptions } from "./auth-js.js";
+export { betterAuthActor } from "./better-auth.js";
+export type { BetterAuthActorOptions } from "./better-auth.js";

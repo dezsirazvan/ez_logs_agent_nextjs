@@ -99,6 +99,7 @@ async function runWithEzlogsCapture(
       queue: queueName,
       retryCount,
       correlationId: extractCorrelationFromPayload(params.payload),
+      ageChecked: true, // a task resumed after wait.for is still its run: one action
       payload: params.payload,
     },
     () => params.next(),

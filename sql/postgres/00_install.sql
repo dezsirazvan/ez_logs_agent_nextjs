@@ -215,6 +215,57 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------
+-- A row image as stored (0.4.32): a value over 8 KB is replaced by its size, never stored (a
+-- 1 MB document would otherwise be copied into ezlogs_audit_log on every write, twice for an
+-- update); a row still over 16 KB keeps values under 1 KB, over 24 KB values under 128 bytes,
+-- and one over 40 KB is a note. The same limits as the Supabase install (cap_size). Measured by
+-- size, never converted to text. A large value that did not change reads the same on both sides
+-- of an update; one changed to a value of the same size says so.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.ezlogs_cap_values(old_j jsonb, new_j jsonb, lim int,
+                                                    OUT old_out jsonb, OUT new_out jsonb)
+  LANGUAGE sql IMMUTABLE
+  SET search_path = public, pg_temp
+AS $$
+  SELECT CASE WHEN old_j IS NOT NULL THEN
+           (SELECT COALESCE(jsonb_object_agg(e.key, CASE WHEN pg_column_size(e.value) > lim
+                                                      THEN to_jsonb(format('[%s bytes, not recorded]', pg_column_size(e.value)))
+                                                      ELSE e.value END), '{}'::jsonb)
+              FROM jsonb_each(old_j) e) END,
+         CASE WHEN new_j IS NOT NULL THEN
+           (SELECT COALESCE(jsonb_object_agg(e.key, CASE WHEN pg_column_size(e.value) > lim
+                                                      THEN to_jsonb(format(CASE WHEN pg_column_size(old_j -> e.key) = pg_column_size(e.value)
+                                                                                     AND (old_j -> e.key) IS DISTINCT FROM e.value
+                                                                                THEN '[%s bytes, changed, not recorded]'
+                                                                                ELSE '[%s bytes, not recorded]' END,
+                                                                           pg_column_size(e.value)))
+                                                      ELSE e.value END), '{}'::jsonb)
+              FROM jsonb_each(new_j) e) END
+$$;
+
+CREATE OR REPLACE FUNCTION public.ezlogs_cap_row(INOUT old_j jsonb, INOUT new_j jsonb)
+  LANGUAGE plpgsql IMMUTABLE
+  SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF COALESCE(pg_column_size(old_j), 0) <= 8192 AND COALESCE(pg_column_size(new_j), 0) <= 8192 THEN
+    RETURN;   -- the common case: nothing to cut
+  END IF;
+  SELECT c.old_out, c.new_out INTO old_j, new_j FROM public.ezlogs_cap_values(old_j, new_j, 8192) c;
+  IF greatest(COALESCE(pg_column_size(old_j), 0), COALESCE(pg_column_size(new_j), 0)) > 16384 THEN
+    SELECT c.old_out, c.new_out INTO old_j, new_j FROM public.ezlogs_cap_values(old_j, new_j, 1024) c;
+  END IF;
+  IF greatest(COALESCE(pg_column_size(old_j), 0), COALESCE(pg_column_size(new_j), 0)) > 24576 THEN
+    SELECT c.old_out, c.new_out INTO old_j, new_j FROM public.ezlogs_cap_values(old_j, new_j, 128) c;
+  END IF;
+  IF COALESCE(pg_column_size(old_j), 0) + COALESCE(pg_column_size(new_j), 0) > 40960 THEN
+    old_j := CASE WHEN old_j IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
+    new_j := CASE WHEN new_j IS NOT NULL THEN jsonb_build_object('note', 'row too large to record') END;
+  END IF;
+END;
+$$;
+
+-- ---------------------------------------------------------------------
 -- 2. Generic trigger function — one function audits every table.
 --    No per-table code generation; we introspect via TG_TABLE_NAME and
 --    to_jsonb(NEW)/to_jsonb(OLD) at trigger-fire time.
@@ -257,16 +308,18 @@ BEGIN
   -- already holds, is outside it: it can only fail where the customer's own
   -- write fails too (disk full, out of memory).
   BEGIN
-    -- At most ROW_BUDGET rows recorded one by one per transaction: past it a
-    -- bulk change (a backfill, an UPDATE of a million rows) is counted in a
+    -- At most 10 MB of rows recorded one by one per transaction (each row
+    -- counted as at least 1,000 bytes, so at most 10,000 rows; 0.4.32: was
+    -- 10,000 rows of any size), as the Supabase install: past it a bulk
+    -- change (a backfill, an UPDATE of a million rows) is counted in a
     -- transaction-local setting, and the statement trigger
     -- (ezlogs_audit_overflow) records it as one change with its count.
-    recorded := COALESCE(NULLIF(current_setting('ezlogs.tx_rows', true), '')::bigint, 0);
+    recorded := COALESCE(NULLIF(current_setting('ezlogs.tx_bytes', true), '')::bigint, 0);
     -- Only where the statement trigger that records the count exists (6th
     -- argument 'bulk'; not a partition written directly, nor a table attached
     -- by an older version and not re-attached yet): elsewhere every row is
     -- recorded, as before.
-    IF recorded >= 10000 AND TG_NARGS >= 6 AND TG_ARGV[5] = 'bulk' THEN
+    IF recorded >= 10000000 AND TG_NARGS >= 6 AND TG_ARGV[5] = 'bulk' THEN
       over_key := 'ezlogs.over_' || md5(COALESCE(NULLIF(TG_ARGV[4], ''), TG_TABLE_NAME) || TG_OP);
       PERFORM set_config(over_key, (COALESCE(NULLIF(current_setting(over_key, true), '')::bigint, 0) + 1)::text, true);
       RETURN COALESCE(NEW, OLD);
@@ -335,13 +388,15 @@ BEGIN
     IF TG_OP = 'UPDATE' AND old_json = new_json THEN
       RETURN NEW;
     END IF;
+    SELECT c.old_j, c.new_j INTO old_json, new_json FROM public.ezlogs_cap_row(old_json, new_json) c;
 
     -- `current_setting(_, true)` returns NULL when the GUC is unset; NULLIF(_, '')
     -- normalizes the '' a session returns once it has read the setting.
     actor_value := COALESCE(NULLIF(current_setting('ezlogs.actor_id', true), ''),
                             (public.ezlogs_statement_tag())[2]);
     correlation_value := public.ezlogs_request_correlation_id();
-    PERFORM set_config('ezlogs.tx_rows', (recorded + 1)::text, true);
+    PERFORM set_config('ezlogs.tx_bytes', (recorded + greatest(1000, COALESCE(pg_column_size(old_json), 0)
+                                                                   + COALESCE(pg_column_size(new_json), 0)))::text, true);
   EXCEPTION
     WHEN lock_not_available THEN
       -- Our table is locked (VACUUM FULL, an index build): skip the row. One
@@ -619,13 +674,13 @@ DECLARE
 BEGIN
   EXECUTE 'REVOKE ALL ON TABLE public.ezlogs_audit_log FROM PUBLIC';
   EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM PUBLIC', seq);
-  EXECUTE 'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow() FROM PUBLIC';
+  EXECUTE 'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow(), public.ezlogs_cap_values(jsonb, jsonb, int), public.ezlogs_cap_row(jsonb, jsonb) FROM PUBLIC';
   FOREACH role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
       EXECUTE format('REVOKE ALL ON TABLE public.ezlogs_audit_log FROM %I', role);
       EXECUTE format('REVOKE ALL ON SEQUENCE %s FROM %I', seq, role);
       EXECUTE format(
-        'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow() FROM %I',
+        'REVOKE EXECUTE ON FUNCTION public.ezlogs_track(text), public.ezlogs_untrack(text), public.ezlogs_audit_trigger(), public.ezlogs_audit_overflow(), public.ezlogs_cap_values(jsonb, jsonb, int), public.ezlogs_cap_row(jsonb, jsonb) FROM %I',
         role
       );
     END IF;

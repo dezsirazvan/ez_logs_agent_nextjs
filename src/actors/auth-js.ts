@@ -44,7 +44,7 @@ export interface AuthJsActorOptions {
  * session or on any thrown error.
  */
 // Auth.js's own session cookie (v5 `authjs.`, v4 `next-auth.`), secure prefixes and chunks included.
-const SESSION_COOKIE = /(?:^|;\s*)(?:__Secure-|__Host-)?(?:authjs|next-auth)\.session-token(?:\.\d+)?=[^;\s]/;
+export const SESSION_COOKIE = /(?:^|;\s*)(?:__Secure-|__Host-)?(?:authjs|next-auth)\.session-token(?:\.\d+)?=[^;\s]/;
 
 export function authJsActor(options: AuthJsActorOptions): ActorFromRequest {
   return async (request): Promise<ActorContext | null> => {

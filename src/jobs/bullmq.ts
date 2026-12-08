@@ -30,6 +30,7 @@ import {
   extractCorrelationFromPayload,
   readActorToken,
   signedActorToken,
+  resolveJobCorrelation,
   runJobWithCapture,
   stampCorrelationOnPayload,
   ACTOR_PAYLOAD_KEY,
@@ -210,6 +211,8 @@ export function wrapBullWorker<T extends BullWorkerLike>(worker: T): T {
             // attemptsMade counts finished attempts: 0 on the first run.
             retryCount: typeof job.attemptsMade === "number" ? job.attemptsMade : null,
             correlationId,
+            // BullMQ's creation time, kept across attempts.
+            createdAtMs: typeof job.timestamp === "number" ? job.timestamp : null,
             // The enqueuing request's human actor, only when its token verifies.
             actor,
             payload: job.data,
@@ -280,7 +283,12 @@ function captureJob(
   errorMessage: string | null,
 ): void {
   try {
-    const correlationId = extractCorrelationFromPayload(job.data);
+    const jobId = job.id !== undefined && job.id !== null ? String(job.id) : null;
+    const correlationId = resolveJobCorrelation(
+      extractCorrelationFromPayload(job.data),
+      jobId,
+      typeof job.timestamp === "number" ? job.timestamp : null,
+    );
     const startedAt =
       typeof job.timestamp === "number" ? new Date(job.timestamp) : new Date();
     const durationMs = job.timestamp ? Date.now() - job.timestamp : null;

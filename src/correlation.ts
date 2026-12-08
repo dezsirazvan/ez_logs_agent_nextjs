@@ -232,6 +232,36 @@ const INBOUND_ID = /^ezl_(\d{13})_[0-9a-f]{8}$/;
 const INBOUND_MAX_AGE_MS = 60 * 60_000;
 const INBOUND_MAX_SKEW_MS = 5 * 60_000;
 
+// A job joins the action that enqueued it only while that action is recent
+// (an hour): a job delayed by days, or a retry hours later, is its own
+// action, never one dated earlier. Ids not in our format carry no time:
+// kept. Same rule as ez_logs_agent's Correlation.recent_for_job?.
+const JOB_MAX_AGE_MS = 60 * 60_000;
+
+export function recentForJob(id: string): boolean {
+  const match = INBOUND_ID.exec(id);
+  if (!match) return true;
+  return Date.now() - Number(match[1]) <= JOB_MAX_AGE_MS;
+}
+
+/**
+ * A job queued without our id (another service, a script without the
+ * agent): each run would start a new action. Its runner keeps the job's id
+ * and creation time on every retry, so an id in our format made of them is
+ * the same for every run (its retries are one action), under the same hour
+ * rule. null without both. FNV-1a, no crypto import (edge-safe module).
+ */
+export function correlationForJob(jobId: string | null | undefined, createdMs: number | null | undefined): string | null {
+  if (!jobId || typeof createdMs !== "number" || !Number.isFinite(createdMs) || createdMs <= 0) return null;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < jobId.length; i += 1) {
+    hash ^= jobId.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const id = `ezl_${Math.trunc(createdMs)}_${hash.toString(16).padStart(8, "0")}`;
+  return INBOUND_ID.test(id) && recentForJob(id) ? id : null;
+}
+
 function isTrustedInboundId(id: string): boolean {
   const match = INBOUND_ID.exec(id);
   if (!match) return false;

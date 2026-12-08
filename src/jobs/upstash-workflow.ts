@@ -312,6 +312,7 @@ export async function captureWorkflowRequest<T>(
       step: () => meta.ranStep?.() ?? meta.stepName ?? null,
       retryCount: retried,
       correlationId,
+      ageChecked: true, // a step id up to 24 hours old (STEP_ID_MAX_AGE_MS): a workflow is one action
       actor,
       // The SDK ends each delivery by throwing: WorkflowAbort after a
       // step ran (and WorkflowCancelAbort on context.cancel()) is a

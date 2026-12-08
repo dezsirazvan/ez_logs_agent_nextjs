@@ -118,7 +118,16 @@ export function _resetStartupAnnouncementForTests(): void {
   delete (globalThis as Record<symbol, unknown>)[STARTUP_ANNOUNCED_KEY];
 }
 
+// The test environment sends nothing unless asked (captureInTest, EZLOGS_CAPTURE_IN_TEST=1), as the
+// Rails agent: a test run's records are not the app's activity, and a token present in the test
+// environment would mix them with production's.
+function skippedInTest(options: InitOptions): boolean {
+  if (typeof process === "undefined" || process.env?.NODE_ENV !== "test") return false;
+  return !(options.captureInTest ?? /^(1|true|yes)$/i.test(process.env.EZLOGS_CAPTURE_IN_TEST?.trim() ?? ""));
+}
+
 function initCapture(options: InitOptions): void {
+  if (skippedInTest(options)) return; // nothing: no timer, no patches, no line
   const config = configuration();
   config.apply(options);
   if (options.logLevel) setLogLevel(options.logLevel);

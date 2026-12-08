@@ -113,6 +113,11 @@ export type ServerActionErrorClassifier = (
 ) => boolean | { errorMessage: string } | null | undefined;
 
 export interface InitOptions {
+  /**
+   * Capture under `NODE_ENV=test` too (default false; or `EZLOGS_CAPTURE_IN_TEST=1`): a test run's
+   * records (fixtures, fake orders) are not the app's activity, so the test environment sends nothing.
+   */
+  captureInTest?: boolean;
   /** Default: `process.env.EZLOGS_SERVER_URL`, else `"https://app.ezlogs.io"`. Set only if you self-host. */
   serverUrl?: string;
   projectToken: string;

@@ -21,10 +21,12 @@ import { logger } from "../logger.js";
 import { build as buildEvent } from "../event-builder.js";
 import { pushEvent } from "../pipeline/buffer.js";
 import {
+  correlationForJob,
   current as currentCorrelation,
   currentJobRun,
   endCorrelationScope,
   generate as generateCorrelation,
+  recentForJob,
   runExcluded,
   runWithCorrelation,
 } from "../correlation.js";
@@ -159,6 +161,21 @@ export function runExcludedJob<T>(work: () => Promise<T>): Promise<T> {
   );
 }
 
+/**
+ * A job run's action: the enqueuing action's id while it is recent (an hour),
+ * else the job's own (the same on every retry, correlationForJob), else a new
+ * one. One rule for every adapter and both BullMQ paths; mirrors
+ * ez_logs_agent's Sidekiq server middleware.
+ */
+export function resolveJobCorrelation(
+  propagated: string | null | undefined,
+  jobId: string | null | undefined,
+  createdMs: number | null | undefined,
+): string {
+  if (propagated) return recentForJob(propagated) ? propagated : generateCorrelation();
+  return correlationForJob(jobId, createdMs) ?? generateCorrelation();
+}
+
 export function isExcludedJob(jobClass: string): boolean {
   try {
     const config = configuration();
@@ -185,6 +202,13 @@ export async function runJobWithCapture<T>(
     step?: string | null | (() => string | null);
     retryCount?: number | null;
     correlationId: string | null;
+    /** When the runner created the job (ms), the same on every retry: ties its runs together without our id. */
+    createdAtMs?: number | null;
+    /**
+     * The adapter already checked the id's age by its own rule (a workflow's
+     * sleeping steps: 24 hours): never the one-hour job rule.
+     */
+    ageChecked?: boolean;
     /**
      * Actor carried from the request that started the job (verified by
      * the adapter). Its DB writes are attributed to it; omitted, the
@@ -209,9 +233,9 @@ export async function runJobWithCapture<T>(
 ): Promise<T> {
   if (isExcludedJob(meta.jobClass)) return runExcludedJob(work);
 
-  // Use the propagated correlation, or generate a new one if absent.
-  // Mirrors Sidekiq server middleware: `job["correlation_id"] || Correlation.generate`.
-  const correlationId = meta.correlationId ?? generateCorrelation();
+  const correlationId = meta.ageChecked && meta.correlationId
+    ? meta.correlationId
+    : resolveJobCorrelation(meta.correlationId, meta.jobId, meta.createdAtMs);
 
   const body = async (): Promise<T> => {
     const startedAt = new Date();

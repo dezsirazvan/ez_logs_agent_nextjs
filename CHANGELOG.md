@@ -3,6 +3,49 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+## [0.4.32] — 2026-12-08
+
+**After upgrading, run `npx ezlogs-nextjs install-triggers` again** (idempotent, no table lock): the audit
+trigger changed. Until you do, it records rows as 0.4.31 did.
+
+### Fixed
+- **`betterAuthActor({ auth })`** (`ezlogs-nextjs/actors`): Better Auth apps name the person in one line, a sign-in's new
+  session included (it asks `auth.api.getSession` with the request's own headers, `disableRefresh`: reading never
+  extends a session in the app's database). Numeric user ids read as text.
+- **An anonymous inline Server Action is captured.** `<form action={async () => { "use server"; await signOut() }}>`
+  (Auth.js's documented sign-out) was left out: only named inline actions were wrapped. It is now named by the
+  function its body calls first ("signOut" reads "Signed out"); one that calls nothing nameable stays as before.
+- **NextAuth v4 sign-ins name the person.** `nextAuthActor` read only the cookies Next received, so a sign-in
+  (whose session exists only in its response) read "Submitted sign-in" with nobody. When there is no session
+  and the request the agent asks about after the handler carries a session cookie, NextAuth's own
+  `getServerSession(req, res, options)` form reads it, as `authJsActor` already did for Auth.js v5. Another
+  cookie with a malformed escape never costs the person (each cookie is decoded on its own).
+- **A job retried by BullMQ keeps one action** across its retries when it carries none of our ids (an id from
+  the job's own id and creation time, within the hour); Upstash Workflow and Trigger.dev keep theirs.
+
+### Changed
+- **A large value is stored as its size, never copied.** The audit trigger copied every row whole into
+  `ezlogs_audit_log` (a 1 MB document twice per update). Now a value over 8 KB is stored as its size
+  (`[N bytes, not recorded]`), a row over 16 KB keeps its values under 1 KB (under 128 bytes past 24 KB),
+  and one still over 40 KB is a note: the Supabase install's limits. Measured by size, never converted to
+  text. A large value that didn't change reads the same on both sides; one changed to the same size says
+  `changed`. A transaction records 10 MB of rows one by one (at most 10,000), then counts the rest.
+- **The rows waiting in `ezlogs_audit_log` are bounded by size too**, not only by count (500,000): at most
+  5% of the database, between 10 and 50 MB, the Supabase install's cap. Past it, the oldest are dropped
+  until half of it is left, with one warning. Measured on the rows waiting, never on the table's size on
+  disk (a drained backlog leaves that high).
+- **postgres.js: a dropped connection can no longer end your process.** A tagged write ran inside
+  postgres.js's `sql.begin`, which, when its connection closes under it (a failover, a killed backend),
+  throws an uncaught error that ends the Node process and leaves the pool stuck. With postgres.js 3.4+ the
+  write now runs on a reserved idle connection: BEGIN, the request's setting and your write sent together,
+  then COMMIT, 2 round trips instead of 4; after a lost connection nothing more is sent on it, and your
+  query gets postgres.js's own error. When no connection is idle within 50 ms (a busy pool) the write runs
+  at once as it would without the agent, recorded without its request (never another's). Results, errors
+  and cancellation are as before (a write cancelled before it started is rolled back after it).
+- **The test environment sends nothing.** Under `NODE_ENV=test`, `ezlogs.init()` does nothing: a test
+  run's records are not the app's activity, and a token present there mixed them with production's. Opt
+  in with `captureInTest: true` or `EZLOGS_CAPTURE_IN_TEST=1` (the Rails agent does the same).
+
 ## [0.4.31] — 2026-12-07
 
 Safe in any app, of any size: a load test and a full audit of the agent (docs/audits/agent_safety_2026-12.md
@@ -109,7 +152,7 @@ request that made them, and the agent says so once at startup.
 ## [0.4.25] — 2026-11-30
 
 ### Added
-- **An outside call says which job run made it.** Each job run gets a random id (`run_id`, 16 hex characters, no meaning): BullMQ, Trigger.dev, Supabase Queues, each Upstash Workflow step delivery, each Inngest execution. The id is sent on that run's job event and on every outside call made inside it, so EZLogs shows each call under the job step that made it: "ran 'Subscription order' · submit to provider: sent data to tele2.se". The link comes from the run's own async scope, not from timing, so two runs at the same moment stay apart. A call made by a request carries none. On Inngest v3 the id is set only around a function body wrapped in `runInsideInngestCorrelation`.
+- **An outside call says which job run made it.** Each job run gets a random id (`run_id`, 16 hex characters, no meaning): BullMQ, Trigger.dev, Supabase Queues, each Upstash Workflow step delivery, each Inngest execution. The id is sent on that run's job event and on every outside call made inside it, so EZLogs shows each call under the job step that made it: "ran 'Subscription order' · submit to provider: sent data to telcopartner.se". The link comes from the run's own async scope, not from timing, so two runs at the same moment stay apart. A call made by a request carries none. On Inngest v3 the id is set only around a function body wrapped in `runInsideInngestCorrelation`.
 - **Rows that existed before the install read by their name.** `install-triggers` now sends, once, the names of rows that already exist, to `POST /api/record_names` with `EZLOGS_PROJECT_TOKEN`. That covers up to 1,000 rows per table and 10,000 in all, taken from the tables other tables point at by a foreign key. A row nobody changes after the install ("Created service integration #7652…") then reads by its name. Only tables the install tracks are read, so `--tables=none` sends nothing. The rules are the Supabase install's: never a table of people or accounts, never one with an email, phone or person's name column, never a table with exactly one row per person or sign-in account (a unique foreign key to `users` or `auth.users`, as an `instructors` table has), never a list of phones or addresses, never a table of secrets or sessions. The name column is `name`, `title`, `number`, `label` or `<record>number`. Reads stop after 5 s per statement and the send after 30 s; without `EZLOGS_PROJECT_TOKEN` nothing is read. The server again drops lists of phones and addresses, bare ids and secrets. A name counts only for actions after it was sent, so history never changes. If the names cannot be sent, the install still succeeds. `--no-names` turns this off.
 - **A call to a private host says what it is, never its name.** A call to `localhost:4318`, `10.0.3.7`, `billing` or `jsmith.local` read "a service". The host is still never sent; the call now carries `host_kind: "internal"` and the port, and reads "an internal service". A public IP address is sent as `host_kind: "address"`, with no port. The rule is the same as in the Rails gem 0.2.30. Optional fields; nothing to configure.
 

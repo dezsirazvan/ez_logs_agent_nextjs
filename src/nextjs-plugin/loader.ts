@@ -714,10 +714,15 @@ export function rewriteInlineServerActions(
     // Skip empty bodies — nothing to wrap.
     if (bodyText.trim().length === 0) continue;
 
+    // An anonymous action is named by the function its body calls first (`await signOut(…)` → "signOut"); one
+    // that calls nothing nameable stays as it is (not captured, as before), never a made-up name.
+    const name = shape.anonymous ? calledName(bodyText) : shape.name;
+    if (!name) continue;
+
     patches.push({
       bodyContentStart,
       bodyContentEnd,
-      name: shape.name,
+      name,
       bodyText,
     });
   }
@@ -749,6 +754,20 @@ export function rewriteInlineServerActions(
 }
 
 /**
+ * The function an anonymous inline action's body calls first, as its name: `await signOut({ … })` → "signOut",
+ * `return db.post.delete(…)` → "delete", `await deletePost(id)` → "deletePost". null when the first statement is no
+ * call. Exported for tests.
+ */
+export function calledName(body: string): string | null {
+  const m = body
+    .replace(/^\s*;?\s*/, "")
+    .match(/^(?:return\s+)?(?:await\s+)?((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*\(/);
+  if (!m) return null;
+  const last = m[1]!.split(".").pop()!.trim();
+  return /^[A-Za-z_$][\w$]{0,63}$/.test(last) ? last : null;
+}
+
+/**
  * Walk backward from the function body's `{` token to identify the
  * function shape and extract the action name. Recognized shapes:
  *
@@ -763,7 +782,7 @@ function identifyFunctionShape(
   tokens: SucraseToken[],
   braceLIdx: number,
   source: string,
-): { name: string } | null {
+): { name: string; anonymous?: boolean } | null {
   // The token immediately before `{` is either `=>` (arrow) or `)`
   // (named function or function expression).
   const beforeBrace = tokens[braceLIdx - 1];
@@ -783,8 +802,9 @@ function identifyFunctionShape(
       const asyncSlice = source.slice(maybeAsync.start, maybeAsync.end);
       if (asyncSlice === "async") cursor -= 1;
     }
-    // Expect `=`.
-    if (!tokens[cursor] || tokens[cursor]!.type !== TT_EQ) return null;
+    // No `=`: an anonymous arrow (`<form action={async () => { "use server"; … }}>`), named by the caller from what
+    // its body calls (calledName), or left alone.
+    if (!tokens[cursor] || tokens[cursor]!.type !== TT_EQ) return { name: "", anonymous: true };
     cursor -= 1;
     // Expect identifier (the const name).
     const nameTok = tokens[cursor];
@@ -858,10 +878,10 @@ function identifyFunctionShape(
     }
     // Function expression: expect `=`.
     if (!tokens[cursor] || tokens[cursor]!.type !== TT_EQ) {
-      // Anonymous function declaration with no LHS is unusable.
+      // A function expression with no LHS: its own name, else anonymous (named from what it calls).
       return nameTok
         ? { name: source.slice(nameTok.start, nameTok.end) }
-        : null;
+        : { name: "", anonymous: true };
     }
     cursor -= 1;
     const constNameTok = tokens[cursor];
