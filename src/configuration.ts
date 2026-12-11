@@ -9,6 +9,7 @@
  * not configurable.
  */
 
+import { detectAppVersion } from "./pipeline/app-version.js";
 import type { LogLevel } from "./logger.js";
 
 /** Categories of who/what performed an action. Mirrors the Ruby
@@ -241,6 +242,12 @@ export interface InitOptions {
    */
   databaseUrl?: string;
   logLevel?: LogLevel;
+  /**
+   * The running app's version (its deployed commit). Unset: EZLOGS_APP_VERSION, else the commit the host sets
+   * (Vercel production, Render, Railway, Heroku, Kamal, Fly, Coolify; not in a preview the host marks). EZLogs sees a deploy when
+   * a new one first arrives.
+   */
+  appVersion?: string;
 }
 
 /**
@@ -377,6 +384,8 @@ export class Configuration {
   sendInterval = 3_000;
   retryAttempts = 3;
   logLevel: LogLevel = "warn";
+  /** The running app's version, sent with every batch (detectAppVersion). */
+  appVersion: string | null = null;
   patchGlobalFetch = true;
   correlationHosts: string[] = [];
   captureOutbound = true;
@@ -418,6 +427,7 @@ export class Configuration {
       (typeof process !== "undefined" ? process.env?.EZLOGS_SERVER_URL : undefined) ||
       DEFAULT_SERVER_URL;
     this.projectToken = options.projectToken;
+    this.appVersion = detectAppVersion(options.appVersion);
     if (options.captureHttp !== undefined) this.captureHttp = options.captureHttp;
     if (options.captureDb !== undefined) this.captureDb = options.captureDb;
     if (options.captureJobs !== undefined) this.captureJobs = options.captureJobs;

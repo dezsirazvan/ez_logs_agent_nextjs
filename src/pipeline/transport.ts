@@ -71,7 +71,8 @@ export const transport = {
       const response = await fetch(url, {
         method: "POST",
         headers,
-        body: JSON.stringify({ events }),
+        // The app's version (detectAppVersion), when known: EZLogs sees a deploy when a new one first arrives.
+        body: JSON.stringify(config.appVersion ? { app_version: config.appVersion, events } : { events }),
         signal: controller.signal,
       });
 

@@ -511,6 +511,13 @@ state are too (`code`, `state`, `verification_code`, `otp*`, `pin`,
 `token*`; `code` stays visible on other routes). A full URL in any
 value, or a value that is a relative link, loses its query and fragment.
 
+### Your app's version (deploys)
+
+Each batch carries the running app's version, so EZLogs sees when you deploy (a new version's first event) and
+your AI can ask "what changed since the last deploy?" without a time. Read once at `init`: the `appVersion`
+option, else `EZLOGS_APP_VERSION`, else the commit your host sets (Vercel `VERCEL_GIT_COMMIT_SHA` in production, Render,
+Railway, Heroku, Kamal, Fly, Coolify; never in a preview the host marks: give an unmarked preview its own key). Nothing personal; with none, nothing is sent.
+
 ## Per-area docs
 
 - [docs/auth.md](./docs/auth.md) — actor extraction (Clerk, NextAuth,

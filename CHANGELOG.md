@@ -3,6 +3,15 @@
 All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
+
+## [0.4.33] — 2026-12-11
+
+### Added
+- **EZLogs sees your deploys.** Each batch carries the running app's version, read once at `init`: the
+  `appVersion` option, else `EZLOGS_APP_VERSION`, else the commit your host sets (Vercel production, Render,
+  Railway, Heroku, Kamal, Fly, Coolify; never in a preview the host marks). When a new version first arrives, EZLogs knows the app
+  was deployed: your AI can ask "what changed since the last deploy?" without giving a time. Nothing personal is
+  sent; an app with no version sends none. Same rule as the Rails agent (0.2.39).
 ## [0.4.32] — 2026-12-08
 
 **After upgrading, run `npx ezlogs-nextjs install-triggers` again** (idempotent, no table lock): the audit
