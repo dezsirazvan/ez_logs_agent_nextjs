@@ -4,6 +4,15 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.34] — 2026-12-14
+
+### Fixed
+- **A post is never saved twice.** When EZLogs saved a post but its reply arrived after the agent's 10-second
+  timeout (a slow moment on the server), the agent sent the post again and EZLogs kept both copies: the same
+  request, job and row changes twice. Each post now carries an id (`batch_id`, a random UUID made with the post),
+  the same on every attempt, and EZLogs saves nothing from a copy it already has. Nothing about your app is in it.
+  An optional field, the same as `ez_logs_agent` 0.2.40 sends: older servers ignore it.
+
 ## [0.4.33] — 2026-12-11
 
 ### Added

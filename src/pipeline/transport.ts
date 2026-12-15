@@ -4,7 +4,7 @@
  * Single HTTP POST. No retries (RetrySender owns that), no buffer
  * interaction, never raises to caller. Returns "success" or "failure".
  *
- * Body: { events: Event[] }. Header: Authorization: Bearer <token>.
+ * Body: { app_version?, batch_id?, events: Event[] }. Header: Authorization: Bearer <token>.
  * Endpoint: POST <serverUrl>/api/events. Connect/read timeout enforced
  * via AbortController (10s — matches Ruby's read_timeout).
  */
@@ -46,7 +46,8 @@ export function batches(events: Event[]): Event[][] {
 const REQUEST_TIMEOUT_MS = 10_000;
 
 export const transport = {
-  async send(events: Event[]): Promise<TransportResult> {
+  /** batchId: the post's id, the same every time it is sent (RetrySender): a copy the server saved is skipped. */
+  async send(events: Event[], batchId?: string): Promise<TransportResult> {
     if (!events || events.length === 0) return "success";
 
     const config = configuration();
@@ -72,7 +73,8 @@ export const transport = {
         method: "POST",
         headers,
         // The app's version (detectAppVersion), when known: EZLogs sees a deploy when a new one first arrives.
-        body: JSON.stringify(config.appVersion ? { app_version: config.appVersion, events } : { events }),
+        // Keys absent when unknown (JSON.stringify drops undefined), in the Ruby agent's order.
+        body: JSON.stringify({ app_version: config.appVersion || undefined, batch_id: batchId, events }),
         signal: controller.signal,
       });
 

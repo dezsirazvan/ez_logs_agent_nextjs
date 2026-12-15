@@ -40,10 +40,13 @@ export const retrySender = {
 
 async function sendBatch(events: Event[]): Promise<TransportResult> {
     const maxAttempts = retryAttempts() + 1; // initial + retries
+    // One id for this post, sent with every attempt: when the server saved it but the reply came
+    // after the timeout, the attempt that follows saves nothing (batch_id).
+    const batchId = newBatchId();
     let attempt = 1;
 
     while (attempt <= maxAttempts) {
-      const result = await attemptSend(events, attempt, maxAttempts);
+      const result = await attemptSend(events, batchId, attempt, maxAttempts);
       if (result === "success") return "success";
       if (result === "rejected") return "failure"; // the same post again can't succeed
 
@@ -61,16 +64,26 @@ async function sendBatch(events: Event[]): Promise<TransportResult> {
 
 async function attemptSend(
   events: Event[],
+  batchId: string | undefined,
   attempt: number,
   maxAttempts: number,
 ): Promise<TransportResult> {
   try {
-    return await transport.send(events);
+    return await transport.send(events, batchId);
   } catch (error) {
     logger.error(
       `RetrySender: transport raised (attempt ${attempt}/${maxAttempts}): ${describeError(error)}`,
     );
     return "failure";
+  }
+}
+
+/** A random UUID (Web Crypto, Node and Edge); without one the post is sent without an id, as before. */
+function newBatchId(): string | undefined {
+  try {
+    return globalThis.crypto.randomUUID();
+  } catch {
+    return undefined;
   }
 }
 
