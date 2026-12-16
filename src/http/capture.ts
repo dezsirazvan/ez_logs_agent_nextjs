@@ -122,7 +122,7 @@ export function captureRoute<TArgs extends unknown[], TResult extends Response |
     };
 
     try {
-      if (!configuration().captureHttp) {
+      if (!configuration().capturesHttp()) {
         return Promise.resolve(runHandler(...args));
       }
 
@@ -332,6 +332,9 @@ export function withMiddlewareCapture<
     };
 
     try {
+      // Turned off (init ran here without a key): the app's middleware as it is, no headers added.
+      // Not on `capturing()`: Edge middleware never runs init, and its id ties a keyed app's page together.
+      if (configuration().startedWithoutKey) return await Promise.resolve(runMiddleware(request, ...rest));
       // Read existing id (forwarded from upstream — load balancer, prior
       // ezlogs hop, etc). Otherwise derive from a platform-injected
       // request id, otherwise generate fresh. We never overwrite —
@@ -540,6 +543,7 @@ interface RequestErrorContext {
  */
 export async function onRequestError(error: unknown, request: RequestErrorRequest, context: RequestErrorContext): Promise<void> {
   try {
+    if (!configuration().capturesHttp()) return;
     if (context?.routeType !== "render") return;
     // A client component failing during server rendering is rendered again in the browser, which
     // usually recovers: only a server component's failure is the page failing.
@@ -659,6 +663,7 @@ export interface PageViewRouteOptions {
 export function pageViewRoute(options: PageViewRouteOptions = {}): (request: Request) => Promise<Response> {
   return async (request: Request): Promise<Response> => {
     try {
+      if (!configuration().capturing()) return new Response(null, { status: 204 }); // no key: nothing read
       const path = await pageViewPath(request);
       if (path !== null) await recordPageView(request, path, options);
     } catch (error) {
@@ -827,7 +832,7 @@ export function capturePagesApi<TArgs extends [PagesApiReq, PagesApiRes, ...unkn
     };
 
     try {
-      if (!configuration().captureHttp) {
+      if (!configuration().capturesHttp()) {
         return Promise.resolve(runHandler(...args));
       }
       const req = args[0];
@@ -962,7 +967,7 @@ export function captureServerAction<TArgs extends unknown[], TResult>(
     };
 
     try {
-      if (!configuration().captureHttp) {
+      if (!configuration().capturesHttp()) {
         return Promise.resolve(runAction(...args));
       }
       // Called from inside another captured action or route: part of that one action (its writes
@@ -1903,7 +1908,7 @@ export async function captureHttpEvent(input: {
   startedAt?: Date;
   context?: CaptureContext;
 }): Promise<void> {
-  if (!configuration().captureHttp) return;
+  if (!configuration().capturesHttp()) return;
 
   const snapshot = await snapshotRequest(input.request);
   if (snapshot === null) return;

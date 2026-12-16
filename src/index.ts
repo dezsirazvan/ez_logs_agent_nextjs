@@ -97,7 +97,11 @@ function announceStartup(serverUrl: string | null, projectToken: string | null):
   if (g[STARTUP_ANNOUNCED_KEY]) return;
   g[STARTUP_ANNOUNCED_KEY] = true;
   if (!serverUrl || !projectToken) {
-    logger.warn("not capturing: projectToken missing in ezlogs.init() (check EZLOGS_PROJECT_TOKEN)");
+    logger.warn(
+      "not capturing: projectToken missing in ezlogs.init() (check EZLOGS_PROJECT_TOKEN). " +
+        "If this database has the install-triggers triggers, ezlogs_audit_log keeps growing until " +
+        "`npx ezlogs-nextjs@latest uninstall-triggers` removes them.",
+    );
     return;
   }
   let host = serverUrl;
@@ -134,6 +138,15 @@ function initCapture(options: InitOptions): void {
 
   warnIfInsecureServerUrl(config.serverUrl, config.allowInsecureTransport);
   announceStartup(config.serverUrl, config.projectToken);
+  // Without a key nothing is captured (0.4.35), as the Rails agent: no timer, no patches, no
+  // audit rows read or deleted, no database context added to the app's queries (every database
+  // path keys on databaseReader), and pushEvent keeps nothing. Removing EZLOGS_PROJECT_TOKEN and
+  // restarting turns EZLogs off.
+  config.startedWithoutKey = !config.capturing(); // a later init with a key turns it back on
+  if (!config.capturing()) {
+    config.databaseReader = null;
+    return;
+  }
 
   flushScheduler.start();
   if (config.patchGlobalFetch) patchGlobalFetch();

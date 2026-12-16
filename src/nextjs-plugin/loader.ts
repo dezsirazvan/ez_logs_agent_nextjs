@@ -24,7 +24,8 @@
 // need it.
 
 import { INSTRUMENTED_IMPORTS } from "./instrumented-imports.js";
-import { relative, sep } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
 
 // Sucrase's deep parser entry point has no published types and lives
 // at an internal path that could move in a future sucrase release.
@@ -177,6 +178,13 @@ function loaderImpl(this: PitchContext, source: string): string {
   // rewrite a "use server" module, which Next then replaces with references. Any other file under
   // actions/ is left alone, so no server import reaches a client bundle.
   if (kind === "server-action" && !hasFileLevelUseServer(source)) return source;
+  // The middleware rule matches any file named middleware.* (Turbopack's globs are not anchored); only
+  // the project's own one is Next's middleware. Any other (lib/api/middleware.ts) only gets the import
+  // pass, which the Turbopack catch-all leaves to this rule. On Next 15.0 to 15.2 the rule has no
+  // browser condition (`browserToo`), so there such a file is left exactly as it is.
+  if (kind === "middleware" && !rootEntry) {
+    return options.browserToo ? source : rewriteInstrumentedImports(source, this.resourcePath);
+  }
   if (!rootEntry) source = rewriteInstrumentedImports(source, this.resourcePath);
   if (kind === "instrumented-imports") return source;
 
@@ -1044,9 +1052,26 @@ function rewriteMiddleware(source: string, name: "middleware" | "proxy" = "middl
 }
 
 /** `<root>/<name>.<ext>` or `<root>/src/<name>.<ext>` (Next's only middleware / proxy locations). */
+// Next's own middleware / proxy: at the project root or under src/. The root is the one given, or,
+// when the command ran from elsewhere (`next dev apps/web` from a monorepo's root), the directory that
+// holds the app's next.config.
 function isRootEntryFile(resourcePath: string, root: string, name: "middleware" | "proxy"): boolean {
+  if (!new RegExp(`^${name}\\.[cm]?[jt]sx?$`).test(basename(resourcePath))) return false;
   const rel = relative(root, resourcePath).split(sep).join("/");
-  return new RegExp(`^(?:src/)?${name}\\.[cm]?[jt]sx?$`).test(rel);
+  if (new RegExp(`^(?:src/)?${name}\\.[cm]?[jt]sx?$`).test(rel)) return true;
+  const dir = dirname(resourcePath);
+  return hasNextConfig(dir) || (basename(dir) === "src" && hasNextConfig(dirname(dir)));
+}
+
+const NEXT_CONFIG_FILES = ["next.config.js", "next.config.mjs", "next.config.cjs", "next.config.ts", "next.config.mts"];
+const nextConfigDirs = new Map<string, boolean>();
+function hasNextConfig(dir: string): boolean {
+  let found = nextConfigDirs.get(dir);
+  if (found === undefined) {
+    found = NEXT_CONFIG_FILES.some((file) => existsSync(join(dir, file)));
+    nextConfigDirs.set(dir, found);
+  }
+  return found;
 }
 
 function rewritePagesApi(source: string, routeModulePath: string): string {

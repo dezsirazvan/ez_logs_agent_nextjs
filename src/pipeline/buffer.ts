@@ -58,6 +58,7 @@ export function _resetDropWarningsForTests(): void {
 
 export function pushEvent(event: Event): void {
   try {
+    if (!configuration().capturing()) return; // no key: nothing is kept, nothing piles up
     // Inside an excluded request only orphan DB events are dropped (no correlation
     // id). A job run there (an excluded Inngest serve route) has its own
     // correlation and keeps all its events.

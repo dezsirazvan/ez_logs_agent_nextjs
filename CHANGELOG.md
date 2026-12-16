@@ -4,6 +4,70 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.35] — 2026-12-15
+
+### Fixed
+- **Next.js 14: captured nothing.** `instrumentation.ts` only runs on Next 14 with
+  `experimental.instrumentationHook`, which nothing turned on, so `register()` never ran; and
+  `withEzlogsConfig` set Next 15's names for its settings, which Next 14 ignores with a warning
+  ("Unrecognized key(s): 'serverExternalPackages', 'turbopack'"). On Next 14 the
+  wrapper now sets `experimental.instrumentationHook: true` (an app that set it keeps its value) and lists the
+  agent in `experimental.serverComponentsExternalPackages`, keeping the app's own entries. Found by a new test
+  that installs the package in a fresh app on each Node and Next.js version and checks what arrives from the
+  production build.
+- **`next build` no longer fails to find the package's types** in an app whose `tsconfig.json` has
+  `"moduleResolution": "node"` (what Next writes when an app has none, and what older apps keep): that setting
+  ignores `exports`, so `import { ezlogs } from "ezlogs-nextjs"` failed the type check. The package now also
+  names its types at the top level and for every subpath (`typesVersions`).
+- **Next.js 15.0 to 15.2: nothing captured with the dev server on Turbopack** (create-next-app's default
+  there). Those versions read Turbopack's settings from `experimental.turbo`, refused the top-level
+  `turbopack` key, and take no rule conditions. The wrapper now gives them the rules that need no condition
+  (route handlers, Pages API routes, middleware, Server Action files) under `experimental.turbo`. Inline
+  `"use server"` functions in page files and job or Supabase clients stay uninstrumented in that dev server
+  only (they need a content condition); the production build captures them. Also in that dev server only: a
+  route file a client component imports a value from is rewritten in the browser copy too.
+- **Without a key, nothing is captured or sent.** With `EZLOGS_PROJECT_TOKEN` unset the agent said "not capturing"
+  but still captured and posted its events without a key (EZLogs refused and kept none of them). Now, like
+  `ez_logs_agent`, it starts nothing: no timer, no patched `fetch`, no trigger reader. Every wrapper (routes,
+  Pages API, Server Actions, middleware, render errors, jobs, Inngest) runs the app's code as it is: no actor or
+  Supabase session lookup, no extra read before a Supabase update or delete, no correlation (so nothing enqueued
+  is stamped), no header added once init ran without a key, nothing kept (the
+  buffer no longer fills to its limit and warns every minute). `pageViewRoute` answers 204 without reading the
+  body or the session, no audit rows are read or deleted, and the Prisma / postgres.js wrappers add nothing to
+  the app's queries. The startup line says the install-triggers triggers, if any, keep writing until removed.
+  Removing the key and restarting turns EZLogs off. One exception: middleware on the Edge runtime (Next 14, and
+  15 before 15.5) never runs `init`, so it cannot tell a missing key from a present one; it still adds its
+  correlation header and may look up the Supabase session on page navigations, as before. Nothing it makes is
+  sent.
+
+- **A `next.config` written as a function of the phase** (`(phase) => ({ ... })`, or async) kept none of the
+  app's settings once wrapped: `withEzlogsConfig` spread the function as if it were the config. It now wraps
+  what the function returns.
+- **A file named `middleware.*` that is not the app's middleware** (`lib/api/middleware.ts`) is no longer
+  rewritten as Next's middleware (with Turbopack its exported `middleware` function was wrapped); its job and
+  Supabase clients are still instrumented. On Next 15.0 to 15.2 with Turbopack, where that rule also reaches
+  browser bundles, such a file is left exactly as it is.
+- **Monorepos:** with the command run from the repository root (`next dev apps/web`), the app's own
+  middleware is recognised by the `next.config` beside it, and the Next.js version is read from the `next`
+  that is running (then the project, then beside this package), so a workspace whose root has another
+  `next` gets the right settings.
+
+### Documented
+- **Next.js 14 with `next dev --turbo`** is not supported: Next 14's Turbopack beta also builds
+  `instrumentation.ts` for Edge and fails there on `pg`. `next dev` (webpack, Next 14's default) and the
+  production build work.
+
+### Added
+- **`npx ezlogs-nextjs uninstall-triggers`** removes what `install-triggers` added: the `ezlogs_audit` triggers
+  on every table (a partitioned table's with its partitions' copies), the `ezlogs_audit_log` table and the
+  `ezlogs_*` functions. Your tables and rows are untouched, and the schema reads as before the install
+  (checked with a schema dump). It runs as one transaction, so it waits at most 100 ms for each table and
+  stops at the first one the app keeps busy (the app's queries wait on it only briefly): that table and those
+  not reached yet are left as they were (still recording, with the log table and functions), the busy one is
+  named, the command exits 1 and running it again carries on. Only triggers that call the install's own functions are dropped. Safe to run again; `--print` shows the SQL. Runs from any copy (`npx ezlogs-nextjs@latest`), since
+  it removes every version's objects.
+- README: **Turn it off**, now and for good.
+
 ## [0.4.34] — 2026-12-14
 
 ### Fixed

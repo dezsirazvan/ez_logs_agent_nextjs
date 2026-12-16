@@ -57,6 +57,10 @@ export const transport = {
       return "failure";
     }
 
+    // No key, no post (0.4.35): the startup line said "not capturing", and nothing leaves the app. Dropped at
+    // once, as a refusal would be (EZLogs keeps nothing sent without a key).
+    if (!config.projectToken) return "rejected";
+
     const url = `${stripTrailingSlash(serverUrl)}/api/events`;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
@@ -64,10 +68,8 @@ export const transport = {
     try {
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
+        Authorization: `Bearer ${config.projectToken}`,
       };
-      if (config.projectToken) {
-        headers["Authorization"] = `Bearer ${config.projectToken}`;
-      }
 
       const response = await fetch(url, {
         method: "POST",

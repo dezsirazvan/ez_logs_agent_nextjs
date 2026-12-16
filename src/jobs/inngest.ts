@@ -40,6 +40,7 @@ import {
   ACTOR_PAYLOAD_KEY,
   CORRELATION_PAYLOAD_KEY,
 } from "./shared.js";
+import { configuration } from "../configuration.js";
 import { createScopedStorage } from "../edge-fallback.js";
 import { runWithActorScope } from "../actor.js";
 import { markJobDelivery } from "../job-delivery.js";
@@ -372,7 +373,7 @@ export async function runInsideInngestCorrelation<T>(
 ): Promise<T> {
   // v4: the middleware already runs this in the event's scope (and the
   // function's event no longer carries the id).
-  if (insideV4Run.read()) return callback();
+  if (insideV4Run.read() || !configuration().capturing()) return callback(); // no key: the run as it is
   const carried = extractCorrelationFromPayload(event?.data);
   const id = carried ?? generateCorrelation();
   // The sending request's human actor, when its signed token verifies.

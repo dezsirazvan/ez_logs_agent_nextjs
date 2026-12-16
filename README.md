@@ -51,7 +51,14 @@ Steps 1-4 take a few minutes; steps 5-7 depend on your stack.
 
 ## Quick start (by hand)
 
-Requires Node 18.17+ and Next.js 14+.
+Requires Node 18.17+ and Next.js 14+. Before each release the package is installed in a fresh app and
+must capture from both the production build and the dev server as create-next-app sets it up (webpack on
+Next 14, Turbopack from 15), on: Node 18 with Next 14 and 15; Node 20 with Next 14, 15.1, 15.2 and 15;
+Node 22 with Next 14, 15 and 16; Node 24 with Next 16 (each the newest release of that line). On Next.js 14, run the
+dev server without `--turbo`: Next 14's Turbopack beta also builds `instrumentation.ts` for the Edge runtime
+and fails there on `pg`. On Next.js 15.0 to 15.2 with Turbopack in development, inline `"use server"`
+functions in page files and job or Supabase clients are not instrumented (those Turbopack versions cannot
+match a file by its content); the production build captures them.
 
 ### 1. Install the package
 
@@ -531,6 +538,26 @@ Railway, Heroku, Kamal, Fly, Coolify; never in a preview the host marks: give an
   failures and how to diagnose them
 - [AGENT_PARITY_NOTES.md](./AGENT_PARITY_NOTES.md) — every intentional
   deviation between this agent and the Ruby agent (`ez_logs_agent`)
+
+## Turn it off
+
+- **Now, without a deploy:** in EZLogs, open **Install & keys** and revoke this app's server key. From that
+  moment EZLogs refuses and keeps nothing sent with it.
+- **Stop the agent:** remove `EZLOGS_PROJECT_TOKEN` from the app's environment and restart (or redeploy). The
+  agent logs `not capturing` and from then on keeps and sends nothing: wrapped routes, jobs and page views run
+  as before with nothing recorded, no audit rows are read and nothing is added to your queries (0.4.35; earlier
+  versions still posted their events, and EZLogs refused them). Triggers from `install-triggers` keep writing
+  into `ezlogs_audit_log` without a key too (a preview or dev database included): remove them as below.
+- **Remove the database triggers** (if you ran `install-triggers`), after stopping the agent:
+  `npx ezlogs-nextjs@latest uninstall-triggers` (works whichever version your app runs). It drops the
+  `ezlogs_audit` triggers, the `ezlogs_audit_log` table and the `ezlogs_*` functions; your tables and rows are
+  untouched. It waits at most 100 ms for each table and stops at the first one your app keeps busy, so your app's
+  queries wait on it only briefly: that table and those not reached yet are left as they were (still working), the
+  busy one is named (a long or idle transaction on it holds it up), and running it again carries on. `--print` shows the SQL first. Without it the triggers keep
+  recording into `ezlogs_audit_log`, which nothing empties once the agent is off.
+- **Remove it:** `npm uninstall ezlogs-nextjs`, then delete the `ezlogs.init` lines from `instrumentation.ts`,
+  the `withEzlogsConfig` wrapper from your Next config, and any `ezlogs*` wrappers you added (jobs, Prisma, page
+  views).
 
 ## Safety guarantees
 

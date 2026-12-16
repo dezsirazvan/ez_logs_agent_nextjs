@@ -1,6 +1,6 @@
 {
   "name": "ezlogs-nextjs",
-  "version": "0.4.34",
+  "version": "0.4.35",
   "description": "EZLogs agent for Next.js — capture HTTP, database, and background-job events as plain-English Action cards.",
   "keywords": [
     "activity-log",
@@ -44,6 +44,9 @@
     "ezlogs-nextjs": "./bin/install-triggers.cjs",
     "install-triggers": "./bin/install-triggers.cjs"
   },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -120,6 +123,52 @@
       "types": "./dist/page-views/client.d.ts",
       "import": "./dist/page-views/client.js",
       "require": "./dist/page-views/client.cjs"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "prisma": [
+        "./dist/db/prisma.d.ts"
+      ],
+      "drizzle": [
+        "./dist/db/drizzle.d.ts"
+      ],
+      "postgres": [
+        "./dist/db/postgres-js.d.ts"
+      ],
+      "supabase": [
+        "./dist/db/supabase.d.ts"
+      ],
+      "bullmq": [
+        "./dist/jobs/bullmq.d.ts"
+      ],
+      "inngest": [
+        "./dist/jobs/inngest.d.ts"
+      ],
+      "trigger": [
+        "./dist/jobs/trigger.d.ts"
+      ],
+      "supabase-queues": [
+        "./dist/jobs/supabase-queues.d.ts"
+      ],
+      "upstash-workflow": [
+        "./dist/jobs/upstash-workflow.d.ts"
+      ],
+      "plugin": [
+        "./dist/nextjs-plugin/index.d.ts"
+      ],
+      "actors": [
+        "./dist/actors/index.d.ts"
+      ],
+      "triggers": [
+        "./dist/triggers/index.d.ts"
+      ],
+      "page-views": [
+        "./dist/page-views/server.d.ts"
+      ],
+      "page-views/client": [
+        "./dist/page-views/client.d.ts"
+      ]
     }
   },
   "scripts": {

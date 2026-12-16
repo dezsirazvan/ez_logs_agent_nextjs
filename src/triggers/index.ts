@@ -26,7 +26,7 @@
 // All four pieces ship now. The HTTP capturers call `flushAuditLog`
 // at the end of each request when `databaseReader` is configured.
 
-export { runInstall, parseArgs, detectEngine, buildTrackingSql } from "./install.js";
+export { runInstall, runUninstall, parseArgs, detectEngine, buildTrackingSql } from "./install.js";
 export type { Detected } from "./install.js";
 export { loadEnvFiles } from "./env-files.js";
 export { collectRecordNames, sendRecordNames, peopleTable, NAMED_TABLES_SQL } from "./record-names.js";

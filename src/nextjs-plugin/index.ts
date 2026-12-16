@@ -18,8 +18,8 @@
 // alias: aliasing a package fights Turbopack's resolve graph
 // (recursion / browser-bundling / CJS interop across Next versions).
 
-import { resolve } from "node:path";
-import { readFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
@@ -110,11 +110,25 @@ const INLINE_ROUTE_FILENAMES = [
  * below must not be asked to accept.
  */
 export function withEzlogsConfig<T extends object = NextConfig>(userConfig?: T): T {
+  // Next also takes a function of the phase (sync or async) returning the config: wrap what it returns,
+  // never the function itself (spreading a function keeps none of the app's settings).
+  if (typeof userConfig === "function") {
+    const configFor = userConfig as unknown as (...args: unknown[]) => object | Promise<object>;
+    return ((...args: unknown[]) => {
+      const resolved = configFor(...args);
+      // Next awaits whatever the function returns: any thenable counts, as it does for Next.
+      return typeof (resolved as { then?: unknown } | null)?.then === "function"
+        ? (resolved as Promise<object>).then((config) => withEzlogsConfig(config))
+        : withEzlogsConfig(resolved as object);
+    }) as unknown as T;
+  }
   const nextConfig = (userConfig ?? {}) as NextConfig;
   const userWebpack = nextConfig.webpack;
   const loaderPath = resolveLoaderPath();
+  // Next loads next.config from the project directory.
+  const projectDir = process.cwd();
 
-  return {
+  const wrapped = {
     ...nextConfig,
     // Mark the agent as a server-external package so Next.js's webpack
     // doesn't try to bundle it through its own pipeline. The agent
@@ -136,9 +150,82 @@ export function withEzlogsConfig<T extends object = NextConfig>(userConfig?: T):
       if (!options.isServer) return installClientServerActionLoaders(merged, options);
       return installLoaders(merged, options);
     },
-    // Next loads next.config from the project directory.
-    turbopack: mergeTurbopackConfig(nextConfig.turbopack, loaderPath, process.cwd()),
-  } as NextConfig as T;
+    turbopack: mergeTurbopackConfig(nextConfig.turbopack, loaderPath, projectDir),
+  } as NextConfig;
+  const { major, minor } = nextVersion(projectDir);
+  if (major === 14) return forNext14(wrapped, nextConfig) as T;
+  if (major === 15 && minor < 3) return forNext15Early(wrapped, nextConfig, loaderPath, projectDir) as T;
+  return wrapped as T;
+}
+
+/**
+ * Next 15.0 to 15.2 read Turbopack's settings from `experimental.turbo` (the top-level `turbopack` came in
+ * 15.3 and is refused before), and their rules have no `condition`. create-next-app sets these versions'
+ * dev server to Turbopack, so without this nothing is captured in development. Carried over: the rules
+ * that need no condition, or only "not in the browser" (route handlers, Pages API routes and middleware
+ * never reach a browser bundle; Server Action files are rewritten on both sides anyway). Left out, as they
+ * need a content condition these versions lack: inline "use server" functions in page files and the import
+ * pass for job and Supabase clients, in development only (the production build uses webpack).
+ */
+function forNext15Early(
+  wrapped: NextConfig,
+  user: NextConfig,
+  loaderPath: string,
+  projectDir: string,
+): NextConfig {
+  const { turbopack: _turbopack, ...rest } = wrapped;
+  const experimental = (user.experimental ?? {}) as Record<string, unknown>;
+  const turbo = (experimental.turbo ?? {}) as TurbopackConfig;
+  return {
+    ...rest,
+    experimental: {
+      ...experimental,
+      turbo: {
+        ...turbo,
+        rules: { ...(turbo.rules ?? {}), ...unconditionalRules(mergeTurbopackConfig(undefined, loaderPath, projectDir).rules ?? {}) },
+      },
+    },
+  };
+}
+
+// The rules a Turbopack without conditions can take, as they are: none, or "not in the browser" only.
+function unconditionalRules(
+  rules: Record<string, TurbopackRule | TurbopackRule[]>,
+): Record<string, TurbopackRule> {
+  const kept: Record<string, TurbopackRule> = {};
+  for (const [glob, rule] of Object.entries(rules)) {
+    if (Array.isArray(rule)) continue;
+    const { condition, ...plain } = rule;
+    const serverOnly = condition !== undefined && Object.keys(condition).length === 1 && (condition as { not?: unknown }).not === "browser";
+    if (condition === undefined) kept[glob] = plain;
+    // Without its condition the rule also reaches browser bundles: the loader is told, so a middleware.*
+    // that is not the app's own is left as it is. A route file a client component imports a value from
+    // (rare; types are erased) is still rewritten in that browser copy, in these versions' dev server only.
+    else if (serverOnly) kept[glob] = { ...plain, loaders: (plain.loaders ?? []).map((l) => (typeof l === "string" ? l : { ...l, options: { ...l.options, browserToo: true } })) };
+  }
+  return kept;
+}
+
+/**
+ * Next 14 knows these settings under their earlier names, and refuses the later ones ("Unrecognized
+ * key(s)"): the external package list is `experimental.serverComponentsExternalPackages`, there is no
+ * top-level `turbopack`, and `instrumentation.ts` runs only with `experimental.instrumentationHook`
+ * (on by default from Next 15). Without it `register()` never runs and nothing is captured. An app
+ * that set `instrumentationHook` itself keeps its value.
+ */
+function forNext14(wrapped: NextConfig, user: NextConfig): NextConfig {
+  const { serverExternalPackages: _external, turbopack: _turbopack, ...rest } = wrapped;
+  const experimental = (user.experimental ?? {}) as Record<string, unknown>;
+  return {
+    ...rest,
+    experimental: {
+      ...experimental,
+      instrumentationHook: experimental.instrumentationHook ?? true,
+      serverComponentsExternalPackages: mergeServerExternalPackages(
+        experimental.serverComponentsExternalPackages as string[] | undefined,
+      ),
+    },
+  };
 }
 
 function mergeServerExternalPackages(
@@ -478,15 +565,39 @@ function resolveLoaderPath(): string {
   return resolve(here, "loader.cjs");
 }
 
-/** Major version of the `next` the project resolves; 0 when unknown. */
-function nextMajorVersion(projectDir: string): number {
-  try {
-    const req = createRequire(resolve(projectDir, "package.json"));
-    const pkg = JSON.parse(readFileSync(req.resolve("next/package.json"), "utf8")) as { version?: string };
-    return Number.parseInt(pkg.version ?? "", 10) || 0;
-  } catch {
-    return 0;
+/**
+ * Major and minor version of the `next` the project resolves; 0 when unknown. From the project
+ * directory first; then from where this package is installed (`next` is its peer, so it sits beside it),
+ * for a monorepo whose `next` lives only in the app while the command runs from the repository root.
+ */
+function nextVersion(projectDir: string): { major: number; minor: number } {
+  for (const from of [runningNext(), resolve(projectDir, "package.json"), resolve(resolveLoaderPath(), "..", "package.json")]) {
+    if (!from) continue;
+    try {
+      const pkg = JSON.parse(readFileSync(createRequire(from).resolve("next/package.json"), "utf8")) as { version?: string };
+      const [major, minor] = (pkg.version ?? "").split(".").map((part) => Number.parseInt(part, 10) || 0);
+      if (major) return { major, minor: minor ?? 0 };
+    } catch {
+      // not resolvable from here; try the next place
+    }
   }
+  return { major: 0, minor: 0 };
+}
+
+// The `next` that is running this config (its CLI or one of its workers): the exact version, even in a
+// workspace whose root has another `next`. A path inside that package, to resolve `next` from.
+function runningNext(): string | undefined {
+  try {
+    const script = realpathSync(process.argv[1] ?? "");
+    const at = script.lastIndexOf(`${sep}node_modules${sep}next${sep}`);
+    return at === -1 ? undefined : join(script.slice(0, at), "package.json");
+  } catch {
+    return undefined;
+  }
+}
+
+function nextMajorVersion(projectDir: string): number {
+  return nextVersion(projectDir).major;
 }
 
 // The files the Turbopack rules above give to another loader kind

@@ -469,6 +469,27 @@ export class Configuration {
     if (options.logLevel) this.logLevel = options.logLevel;
   }
 
+  /**
+   * init() ran here without a key: EZLogs was turned off for this process. Not the same as
+   * `!capturing()`, which is also true in an isolate where init never runs (Edge middleware),
+   * where the middleware still passes its correlation id to the app's Node entry points.
+   */
+  startedWithoutKey = false;
+
+  /**
+   * True once init() has given a server and a key. Without a key the agent
+   * captures nothing: no events are buffered, no audit rows are claimed and
+   * no database work is added to the app's queries.
+   */
+  capturing(): boolean {
+    return Boolean(this.serverUrl && this.projectToken);
+  }
+
+  /** HTTP capture is on: a key, and captureHttp not turned off. */
+  capturesHttp(): boolean {
+    return this.captureHttp && this.capturing();
+  }
+
   allExcludedPaths(): ExcludedPathPattern[] {
     return [...DEFAULT_EXCLUDED_PATHS, ...this.excludedPaths];
   }

@@ -485,3 +485,89 @@ async function sendExistingNames(
     out(`[ezlogs] Could not read the names of existing records: ${error instanceof Error ? error.message : String(error)}.`);
   }
 }
+
+const UNINSTALL_HELP = `\
+Remove the ezlogs-nextjs row-trigger audit capture from Postgres.
+
+Usage:
+  npx ezlogs-nextjs uninstall-triggers [options]
+
+Drops the ezlogs_audit triggers from every table, the ezlogs_audit_log
+table (changes not yet sent go with it) and the ezlogs_* functions.
+Nothing of your app's own tables or rows is changed. Safe to run again.
+It waits at most 100 ms for each table and stops at the first one your app
+keeps busy, leaving it and the tables not reached yet as they were (still
+working); running the command again carries on. A long or idle transaction
+on the named table holds it up until it ends.
+
+Options:
+  --connection=<url>   Database connection string. Defaults to DATABASE_URL
+                       or POSTGRES_URL from the environment.
+  --print              Print the SQL; do not run it.
+  --help               Show this message.
+`;
+
+export async function loadUninstallSql(): Promise<string> {
+  return readFile(join(HERE, "..", "..", "sql", "postgres", "uninstall.sql"), "utf8");
+}
+
+/**
+ * `npx ezlogs-nextjs uninstall-triggers` (0.4.35): removes what install-triggers added. Returns 0 on success.
+ * The CLI wires `exec` with a `pg` client.
+ */
+export async function runUninstall(
+  args: ParsedArgs,
+  options: Pick<RunOptions, "exec" | "out"> = {},
+): Promise<number> {
+  const out = options.out ?? ((line: string) => {
+    // eslint-disable-next-line no-console
+    console.log(line);
+  });
+  if (args.help) {
+    out(UNINSTALL_HELP);
+    return 0;
+  }
+  const sql = await loadUninstallSql();
+  if (args.print) {
+    out(sql);
+    return 0;
+  }
+  if (detectEngine(args.connection).engine !== "postgres") {
+    out("[ezlogs] uninstall-triggers needs a Postgres connection: set --connection=<url> or DATABASE_URL.");
+    return 1;
+  }
+  if (!options.exec) {
+    out("[ezlogs] No database connection to run the uninstall with.");
+    return 1;
+  }
+  let result: unknown;
+  try {
+    result = await options.exec(sql);
+  } catch (err) {
+    out(`[ezlogs] uninstall-triggers failed: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
+  }
+  const left = leftOver(result);
+  if (left === null) {
+    out("[ezlogs] Ran the uninstall. If a WARNING named busy tables, run it again to finish.");
+    return 0;
+  }
+  if (left > 0) {
+    out(
+      "[ezlogs] Some tables were busy and were left as they were (still working). " +
+        "Nothing else changed on them; run `npx ezlogs-nextjs uninstall-triggers` again to finish.",
+    );
+    return 1;
+  }
+  out("[ezlogs] Removed: the ezlogs_audit triggers, the ezlogs_audit_log table and the ezlogs_* functions. Your data is untouched.");
+  return 0;
+}
+
+// The script's last statement counts what is left (uninstall.sql). `pg` answers a script
+// with one result per statement; null when the count can't be read.
+function leftOver(result: unknown): number | null {
+  const results = Array.isArray(result) ? result : [result];
+  const last = results[results.length - 1] as { rows?: Array<{ ezlogs_left?: unknown }> } | undefined;
+  const value = last?.rows?.[0]?.ezlogs_left;
+  return typeof value === "number" ? value : null;
+}

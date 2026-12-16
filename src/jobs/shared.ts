@@ -146,6 +146,7 @@ export function emitJobEvent(input: JobEmitInput): void {
  * dropped while it runs. Work it starts under another id (a job of its own) is captured as usual.
  */
 export function runExcludedJob<T>(work: () => Promise<T>): Promise<T> {
+  if (!configuration().capturing()) return work(); // no key: the job as it is
   const correlationId = generateCorrelation();
   const body = async (): Promise<T> => {
     const startedAt = new Date();
@@ -231,6 +232,8 @@ export async function runJobWithCapture<T>(
   },
   work: () => Promise<T>,
 ): Promise<T> {
+  // No key: the job as it is, no correlation (so nothing it enqueues is stamped), no actor read.
+  if (!configuration().capturing()) return work();
   if (isExcludedJob(meta.jobClass)) return runExcludedJob(work);
 
   const correlationId = meta.ageChecked && meta.correlationId

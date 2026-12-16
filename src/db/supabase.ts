@@ -42,18 +42,20 @@ import {
 } from "./shared.js";
 
 /**
- * Returns true when the trigger path will be the authoritative source
- * for `table`'s writes — i.e. `databaseReader` is wired AND we've
- * confirmed `ezlogs_audit` is attached to `table`. In that case the
- * supabase adapter's emit is suppressed (gate in `emitDbEvent`), and
- * any pre-read we do here would be thrown away. Skip it.
+ * True when a pre-read of `table`'s row before an update or delete would be
+ * thrown away: without a key (nothing is emitted, and the app's database is
+ * never queried for EZLogs), or when the trigger path is the authoritative
+ * source for `table`'s writes (`databaseReader` is wired AND `ezlogs_audit`
+ * is attached to it): the adapter's emit is suppressed (gate in
+ * `emitDbEvent`) and the trigger's `old_row` carries the before-state.
  *
  * When detection is still null (in flight or failed) we DON'T skip:
  * losing the `from` value is a worse outcome than one wasted SELECT,
  * and the suppress-all gate keeps the dashboard quiet anyway.
  */
-function triggerPathWillCapture(table: string): boolean {
+function skipPreread(table: string): boolean {
   const config = configuration();
+  if (!config.capturing()) return true;
   if (!config.databaseReader) return false;
   const tracked = config.triggerTrackedTables;
   if (tracked === null) return false;
@@ -383,7 +385,7 @@ function wrapMutation(
         // this table — its `old_row` carries the same before-state with
         // no extra round-trip. The adapter emit is suppressed downstream
         // so anything we read here would be discarded.
-        if (triggerPathWillCapture(ctx.table)) return;
+        if (skipPreread(ctx.table)) return;
         const prereadFilters = prereadFiltersFromCaptured(filters);
         if (prereadFilters !== null) {
           beforeRowRef.row = await preread(ctx.table, prereadFilters);
@@ -411,7 +413,7 @@ function wrapDeleteMutation(
       async () => {
         // Same skip rule as updates — trigger path's `old_row` has the
         // pre-state. No reason to round-trip again.
-        if (triggerPathWillCapture(table)) return;
+        if (skipPreread(table)) return;
         const prereadFilters = prereadFiltersFromCaptured(filters);
         if (prereadFilters !== null) {
           beforeRowRef.row = await preread(table, prereadFilters);
