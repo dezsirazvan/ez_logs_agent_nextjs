@@ -33,7 +33,8 @@ let commandName = "install-triggers";
   // DATABASE_URL usually lives in .env / .env.local: load them the way
   // Next.js does (already-set variables win).
   const envFiles = loadEnvFiles(process.cwd());
-  if (envFiles.length > 0) console.log(`[ezlogs] Loaded env from ${envFiles.join(", ")}`);
+  // On stderr: with --print, stdout carries only the SQL, to paste into an SQL editor as it is.
+  if (envFiles.length > 0) console.error(`[ezlogs] Loaded env from ${envFiles.join(", ")}`);
 
   const argv = process.argv.slice(2);
   const command = argv.find((a) => !a.startsWith("-"));

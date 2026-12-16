@@ -4,6 +4,14 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.36] — 2026-12-16
+
+### Fixed
+- **`install-triggers --print` and `uninstall-triggers --print` printed a line that was not SQL.** Run from
+  an app's folder with a `.env` or `.env.local`, their output began with `[ezlogs] Loaded env from .env`,
+  and pasting it into an SQL editor (the Supabase one included) failed at `[`. That line now goes to stderr:
+  stdout carries only the SQL.
+
 ## [0.4.35] — 2026-12-15
 
 ### Fixed
