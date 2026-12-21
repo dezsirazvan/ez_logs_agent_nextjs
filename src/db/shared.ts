@@ -22,7 +22,7 @@ import { pushEvent } from "../pipeline/buffer.js";
 import { current as currentCorrelation } from "../correlation.js";
 import { getCurrentActor } from "../actor.js";
 import { matchesSensitiveKey, scrubSecretsInText } from "../http/sanitize.js";
-import { isPersonalColumn, isPersonalKey, isPersonalTable, maskPersonalNested, maskPersonalValue } from "../personal-fields.js";
+import { isPersonalColumn, isPersonalKey, isPersonalTable, maskPersonalNested, maskPersonalValue, personalWords } from "../personal-fields.js";
 
 export type DbOperation = "create" | "update" | "destroy";
 
@@ -224,7 +224,7 @@ export function emitDbEvent(input: DbEmitInput): void {
     // of time, so the gate lives here.
     if (input.operation === "update") {
       const meaningful = input.changes
-        ? filterMeaningfulChanges(input.changes)
+        ? filterMeaningfulChanges(input.changes, [input.table, input.modelClass])
         : [];
       if (meaningful.length === 0) return;
     }
@@ -287,12 +287,12 @@ function buildContext(input: DbEmitInput): Record<string, unknown> | null {
     (input.operation === "create" || input.operation === "destroy") &&
     input.initialAttributes
   ) {
-    const filtered = filterMeaningfulAttributes(input.initialAttributes);
+    const filtered = filterMeaningfulAttributes(input.initialAttributes, [input.table, input.modelClass]);
     if (filtered !== null) context.initial_attributes = maskPersonalAttributes(filtered, personalTable(input));
   }
 
   if (input.operation === "update" && input.changes) {
-    const filtered = filterMeaningfulChanges(input.changes);
+    const filtered = filterMeaningfulChanges(input.changes, [input.table, input.modelClass]);
     if (filtered.length > 0) {
       const table = personalTable(input);
       context.changes = filtered.map((c) => {
@@ -352,10 +352,11 @@ function maskPersonalAttributes(
 
 export function filterMeaningfulAttributes(
   attrs: Record<string, unknown>,
+  table?: TableNames,
 ): Record<string, unknown> | null {
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(attrs)) {
-    if (!isMeaningfulAttribute(key)) continue;
+    if (!isMeaningfulAttribute(key, table)) continue;
     const value = attrs[key];
     if (value === null || value === undefined) continue;
     if (!isScalar(value)) continue;
@@ -373,14 +374,15 @@ const PASSWORD_CHANGE: DbAttributeChange = Object.freeze({ attribute: "password"
 
 export function filterMeaningfulChanges(
   changes: DbAttributeChange[],
+  table?: TableNames,
 ): DbAttributeChange[] {
   // Only with a known before-value: a write that merely carries the hash (Prisma's `data: { ...user }`,
   // an upsert) would otherwise read as a password change that never happened.
   const passwordChanged = changes.some(
     (c) => PASSWORD_HASH_COLUMN.test(c.attribute) && c.from !== undefined && c.to !== undefined && !sameJson(c.from, c.to),
   );
-  const kept = flattenNestedChanges(changes).filter((c) => {
-    if (!isMeaningfulAttribute(c.attribute)) return false;
+  const kept = flattenNestedChanges(changes, table).filter((c) => {
+    if (!isMeaningfulAttribute(c.attribute, table)) return false;
     if (!isScalar(c.to)) return false;
     // If `from` is undefined, the adapter didn't have a previous value
     // (e.g. supabase update without pre-read). Keep the change so the
@@ -443,7 +445,7 @@ function leafRank(change: DbAttributeChange): number {
   return change.from === null || change.to === null ? 1 : 0;
 }
 
-function flattenNestedChanges(changes: DbAttributeChange[]): DbAttributeChange[] {
+function flattenNestedChanges(changes: DbAttributeChange[], table?: TableNames): DbAttributeChange[] {
   if (!changes.some((c) => isPlainRecord(c.to) || isPlainRecord(c.from))) return changes;
   const out: DbAttributeChange[] = [];
   const nested: DbAttributeChange[] = [];
@@ -455,7 +457,7 @@ function flattenNestedChanges(changes: DbAttributeChange[]): DbAttributeChange[]
     // A sensitive / ignored column drops the whole document. Nested
     // sensitive keys are dropped by the per-leaf check on the dotted
     // name (`settings.api_key`).
-    if (!isMeaningfulAttribute(c.attribute)) continue;
+    if (!isMeaningfulAttribute(c.attribute, table)) continue;
     const leaves: DbAttributeChange[] = [];
     collectLeafChanges(c.attribute, c.from, c.to, 1, leaves);
     // Stable sort: document order within a rank.
@@ -523,10 +525,35 @@ function sameJson(a: unknown, b: unknown): boolean {
   }
 }
 
-export function isMeaningfulAttribute(name: string): boolean {
+export function isMeaningfulAttribute(name: string, table?: TableNames): boolean {
   if (IGNORED_ATTRIBUTES.includes(name)) return false;
-  if (isDbSensitive(name)) return false;
+  if (isDbSensitive(name) || isOneTimeCodeColumn(name, table)) return false;
   return true;
+}
+
+// A table of one-time codes and links: by a word of its name ("verification", "email_verifications",
+// "otp_codes", "magic_links"), or a table of codes named for signing in ("login_codes", "sms_codes",
+// "two_factor_codes"). Its code column is a secret whatever it is called: Better Auth's "verification" keeps
+// the emailed code in "value" and a reset, magic-link or one-time token in "identifier". Same rule as the
+// trigger SQL, the Supabase install, the Rails agent and the server (SensitiveFieldRedactor).
+export const ONE_TIME_CODE_TABLE_WORDS = ["verification", "verifications", "otp", "otps", "passcode", "passcodes", "magic"];
+export const SIGN_IN_CODE_TABLE_WORDS = ["login", "signin", "sign", "sms", "auth", "email", "phone", "mfa", "factor", "time", "verify"];
+export const ONE_TIME_CODE_COLUMNS = ["value", "code", "identifier"];
+
+type TableNames = string | null | undefined | ReadonlyArray<string | null | undefined>;
+
+export function isOneTimeCodeColumn(name: string, tables?: TableNames): boolean {
+  const names = Array.isArray(tables) ? tables : [tables];
+  if (!names.some((t) => isOneTimeCodeTable(t))) return false;
+  const words = personalWords(name);
+  return ONE_TIME_CODE_COLUMNS.includes(words[words.length - 1] ?? "");
+}
+
+function isOneTimeCodeTable(table: string | null | undefined): boolean {
+  const words = personalWords(table);
+  if (words.some((w) => ONE_TIME_CODE_TABLE_WORDS.includes(w))) return true;
+  const last = words[words.length - 1];
+  return (last === "code" || last === "codes") && words.some((w) => SIGN_IN_CODE_TABLE_WORDS.includes(w));
 }
 
 export function isDbSensitive(name: string): boolean {

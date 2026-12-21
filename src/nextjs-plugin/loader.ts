@@ -24,6 +24,7 @@
 // need it.
 
 import { INSTRUMENTED_IMPORTS } from "./instrumented-imports.js";
+import { FILE_LEVEL_USE_SERVER } from "./use-server.js";
 import { existsSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 
@@ -163,7 +164,16 @@ function loaderImpl(this: PitchContext, source: string): string {
   }
 
   const options = readOptions(this);
-  const kind = (options.kind as string | undefined) ?? "app-route-handler";
+  let kind = (options.kind as string | undefined) ?? "app-route-handler";
+  // The Turbopack catch-all (Next 15.3+): a module of Server Actions by the very pattern its rule matched, else a
+  // server file that imports an instrumented library (that half of the rule never runs in the browser).
+  if (kind === "server-file") {
+    const useServer = FILE_LEVEL_USE_SERVER.test(source);
+    // A module of Server Actions outside the app (a workspace package) is left alone on both sides: the
+    // import the wrap adds may not resolve from there (pnpm), as webpack's rule keeps to the project too.
+    if (useServer && !insideAnApp(this.resourcePath)) return source;
+    kind = useServer ? "server-action" : "instrumented-imports";
+  }
   const routeModulePath = computeRouteModulePath(this.resourcePath, kind);
 
   // Every server file gets its library imports instrumented, whichever
@@ -1049,6 +1059,16 @@ function rewriteMiddleware(source: string, name: "middleware" | "proxy" = "middl
   }
 
   return source;
+}
+
+// A file of a Next.js app: a folder above it holds a next.config. Not the working directory, which is the
+// monorepo's root when the command ran from there (`next dev apps/web`).
+// shortcut: a sibling Next.js app's file counts as inside; refine when a monorepo reports one.
+function insideAnApp(resourcePath: string): boolean {
+  for (let dir = dirname(resourcePath); ; dir = dirname(dir)) {
+    if (hasNextConfig(dir)) return true;
+    if (dirname(dir) === dir) return false;
+  }
 }
 
 /** `<root>/<name>.<ext>` or `<root>/src/<name>.<ext>` (Next's only middleware / proxy locations). */

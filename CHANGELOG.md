@@ -4,6 +4,30 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.37] — 2026-12-21
+
+### Security
+- **A one-time code never leaves the app.** A table of one-time codes and links, by a word of its name
+  (Better Auth's `verification`, `verification_tokens`, `email_verifications`, `otp_codes`, `magic_links`) or a
+  table of codes named for signing in (`login_codes`, `sms_codes`, `two_factor_codes`), is captured without
+  its `value`, `code` or `identifier` column, whatever it is called there, by ORM capture (judged by the
+  table and the model's name) and by the database triggers (rules version p4: `install-triggers`
+  re-attaches every table once). Column names alone missed it: Better Auth keeps the emailed code in `value`
+  and a reset token in `identifier`. A business table of codes (`discount_codes`) keeps its `code`.
+
+### Fixed
+- **Server Actions kept outside an `actions/` folder were not captured.** A module of Server Actions was
+  wrapped only under an `actions/` folder or as an `actions.ts` beside a route, so an app that keeps them in
+  feature folders (`src/features/poll/actions.ts`, as an open-source scheduling app does) sent its form
+  submissions only as row changes: no request, no person, each in an action of its own. Any file of the app
+  whose first statement is `"use server"` is now wrapped, wherever it lives: with webpack on every version,
+  and with Turbopack (Next 16's build and dev, Next 15's dev) from Next 15.3 (a content condition). Next 15.0
+  to 15.2 on Turbopack, whose rules have no content condition, still wrap only the `actions/` folders in
+  development; their production build (webpack) wraps every one. Not wrapped: a module in another package
+  of a monorepo (the import the wrap adds may not resolve from there), one whose `"use server"` follows
+  another directive. The Node × Next.js test app now submits a form whose action lives in `features/` and
+  one whose action lives in `actions/`.
+
 ## [0.4.36] — 2026-12-16
 
 ### Fixed

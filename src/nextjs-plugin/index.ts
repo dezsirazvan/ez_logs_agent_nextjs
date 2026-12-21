@@ -24,6 +24,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { INSTRUMENTED_IMPORT_CONTENT } from "./instrumented-imports.js";
+import { FILE_LEVEL_USE_SERVER } from "./use-server.js";
 
 interface NextConfig {
   webpack?: (
@@ -316,18 +317,13 @@ function mergeTurbopackConfig(
       };
     }
 
-    // Server Actions live in user-conventional directories: `actions/`,
-    // `app/actions/`, `src/actions/`, `src/app/actions/`. We scope the
-    // loader to those paths instead of running on every TS file —
-    // running on every file caused Turbopack to double-append `.tsx`
-    // to imports of unrelated component files (it normalizes paths
-    // through the loader's `as` hint, even when the loader returns
-    // source unchanged).
-    //
-    // Files outside these conventional locations that still use
-    // `"use server"` will not be auto-wrapped — users with non-standard
-    // layouts can fall back to manual `captureServerAction()` or open
-    // an issue.
+    // Server Actions in the conventional folders (`actions/`, an
+    // `actions.ts` beside a route), by path alone: Next 15.0 to 15.2
+    // have no content condition and keep only these. Not a rule on
+    // every TS file: a loader chain on unrelated files made Turbopack
+    // double-append `.tsx` to their imports. A module of Server Actions
+    // anywhere else (a feature folder) is matched by its file-level
+    // "use server" in the catch-all below.
     const actionGlobs = [
       `**/{actions,src/actions}/**/*.${ext}`,
       `**/{app,src/app}/**/actions.${ext}`,
@@ -380,25 +376,35 @@ function mergeTurbopackConfig(
     }
 
     // Any other server file that imports an instrumented library (a
-    // queue / workflow client, a serve() wrapper, a Supabase factory).
-    // The content condition keeps the rule off every other file (a
-    // loader chain on unrelated files triggers Turbopack's
-    // path-doubling bug, see above), and no `as`: the rewrite only adds
-    // plain JS. Files another rule above owns are excluded: those rules
-    // run the same import pass themselves.
+    // queue / workflow client, a serve() wrapper, a Supabase factory),
+    // and a module of Server Actions wherever it lives (a feature folder),
+    // found by its file-level "use server" (both sides, like the actions
+    // folders above; one in an actions folder may match both rules, and
+    // either gives the same rewrite: no exclusion by path, which would
+    // depend on how Turbopack spells the path). One rule with either condition: Next before 16
+    // refuses a list of rules under one glob and runs only one of two
+    // rules that match the same file. The loader tells the two apart by
+    // the same pattern ("server-file"). The content conditions keep the
+    // rule off every other file (a loader chain on unrelated files
+    // triggers Turbopack's path-doubling bug, see above), and no `as`:
+    // the rewrite only adds plain JS. The import half leaves out files
+    // another rule above owns: those rules run the same import pass.
     ezlogsRules[`**/*.${ext}`] = {
       condition: {
         all: [
-          { not: "browser" },
-          { content: INSTRUMENTED_IMPORT_CONTENT },
           { not: { path: /(^|[\\/])node_modules[\\/]/ } },
-          { not: { any: ownedByOtherRules(wrapProxy) } },
+          {
+            any: [
+              { content: FILE_LEVEL_USE_SERVER },
+              { all: [{ not: "browser" }, { content: INSTRUMENTED_IMPORT_CONTENT }, { not: { any: ownedByOtherRules(wrapProxy) } }] },
+            ],
+          },
         ],
       },
       loaders: [
         {
           loader: loaderPath,
-          options: { kind: "instrumented-imports" },
+          options: { kind: "server-file" },
         },
       ],
     };
@@ -523,25 +529,21 @@ function installLoaders(
   return updated;
 }
 
-// Server Actions — scoped to the conventional `actions/` directories. Running on every file broke
-// Turbopack import resolution (the `as` hint doubled extensions on component imports). The loader
-// still skips any file without a top-level "use server" directive. Installed in the server AND the
-// client compilation: Next derives an action's id from its exported function's signature in each, so
-// a module rewritten on one side only gave the client an id the server did not know ("Server Action
-// … was not found"). In the client compilation Next replaces the module with references, so nothing
-// of the agent reaches the browser bundle.
+// Server Actions: every module of the project whose first statement is "use server", wherever it lives
+// (actions/ folders, beside a route, feature folders). The loader returns any other file unchanged at
+// once (a prefix scan), so webpack runs it on every project file. (Turbopack's rules are scoped by a
+// content condition instead: a loader chain on unrelated files breaks its import resolution.) Installed
+// in the server AND the client compilation: Next derives an action's id from its exported function's
+// signature in each, so a module rewritten on one side only gave the client an id the server did not
+// know ("Server Action … was not found"). In the client compilation Next replaces the module with
+// references, so nothing of the agent reaches the browser bundle.
 function serverActionRules(projectDir: string, extPattern: string, loaderPath: string): WebpackRule[] {
-  const actionDirs = ["actions", "src/actions", "app/actions", "src/app/actions"].map((d) => resolve(projectDir, d));
   return [
     {
       test: new RegExp(`\\.(${extPattern})$`),
-      include: actionDirs,
-      use: [{ loader: loaderPath, options: { kind: "server-action", projectDir } }],
-    },
-    // Sibling-style actions: app/<route>/actions.ts, src/app/<route>/actions.ts.
-    {
-      test: new RegExp(`[/\\\\]actions\\.(${extPattern})$`),
-      include: [resolve(projectDir, "app"), resolve(projectDir, "src/app")],
+      // The project's own files: a workspace package's module (pnpm) may not resolve the import the wrap adds.
+      include: [projectDir],
+      exclude: /[\\/]node_modules[\\/]/,
       use: [{ loader: loaderPath, options: { kind: "server-action", projectDir } }],
     },
   ];
@@ -610,10 +612,9 @@ function ownedByOtherRules(wrapProxy: boolean): TurbopackCondition[] {
     { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?route${ext}`) },
     { path: new RegExp(`(^|${sep})pages${sep}api${sep}`) },
     { path: new RegExp(`(^|${sep})middleware${ext}`) },
-    // Only a "use server" module belongs to the Server Action rule; any other server file there (a queue
-    // helper importing bullmq) keeps the import pass of the catch-all.
-    { all: [{ path: new RegExp(`(^|${sep})actions${sep}`) }, { content: /"use server"|'use server'/ }] },
-    { all: [{ path: new RegExp(`(^|${sep})app${sep}(.*${sep})?actions${ext}`) }, { content: /"use server"|'use server'/ }] },
+    // A module of Server Actions, wherever it lives, belongs to a Server Action rule; any other server file
+    // (a queue helper in actions/ importing bullmq) keeps the import pass of the catch-all.
+    { content: FILE_LEVEL_USE_SERVER },
     {
       all: [
         { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?(${INLINE_ROUTE_FILENAMES.join("|")})${ext}`) },

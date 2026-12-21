@@ -6,7 +6,7 @@
    logs:
 
    ```
-   [ezlogs] capturing → app.ezlogs.io (project …1a2b)
+   [ezlogs] capturing → app.ezlogs.io (key ezlsrv_a1b2c3d4…)
    ```
 
    `[ezlogs] not capturing: projectToken missing …` means the env

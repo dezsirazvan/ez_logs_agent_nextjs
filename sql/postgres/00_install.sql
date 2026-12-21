@@ -113,13 +113,49 @@ AS $$
     FROM (SELECT lower(regexp_replace(k, '([a-z0-9])([A-Z])', '\1_\2', 'g')) AS s) AS words
 $$;
 
+-- A table of one-time codes and links: by a word of its name ("verification",
+-- "email_verifications", "otp_codes", "magic_links"), or a table of codes
+-- named for signing in ("login_codes", "sms_codes", "two_factor_codes"). Its
+-- code column is a secret whatever it is called: Better Auth's "verification"
+-- keeps the emailed code in "value" and a reset, magic-link or one-time token
+-- in "identifier". Mirrors isOneTimeCodeColumn in src/db/shared.ts (same word
+-- split: acronyms, then camelCase), the Supabase install, the Rails agent and
+-- the server's SensitiveFieldRedactor.
+CREATE OR REPLACE FUNCTION public.ezlogs_is_one_time_code_column(tbl text, k text) RETURNS boolean
+  LANGUAGE sql IMMUTABLE
+AS $$
+  SELECT COALESCE(
+           (t && ARRAY['verification', 'verifications', 'otp', 'otps', 'passcode', 'passcodes', 'magic']
+             OR (t[cardinality(t)] IN ('code', 'codes')
+                 AND t && ARRAY['login', 'signin', 'sign', 'sms', 'auth', 'email', 'phone', 'mfa', 'factor', 'time', 'verify']))
+           AND c[cardinality(c)] = ANY (ARRAY['value', 'code', 'identifier']),
+           false)
+    FROM (SELECT array_remove(regexp_split_to_array(lower(regexp_replace(regexp_replace(COALESCE(tbl, ''),
+                   '([A-Z]+)([A-Z][a-z])', '\1_\2', 'g'), '([a-z0-9])([A-Z])', '\1_\2', 'g')), '[^a-z0-9]+'), '') AS t,
+                 array_remove(regexp_split_to_array(lower(regexp_replace(regexp_replace(COALESCE(k, ''),
+                   '([A-Z]+)([A-Z][a-z])', '\1_\2', 'g'), '([a-z0-9])([A-Z])', '\1_\2', 'g')), '[^a-z0-9]+'), '') AS c) AS words
+$$;
+
+-- A row image without its secret columns: by name, and the code column of
+-- a table of one-time codes.
+CREATE OR REPLACE FUNCTION public.ezlogs_strip_sensitive_row(r jsonb, tbl text) RETURNS jsonb
+  LANGUAGE sql IMMUTABLE
+AS $$
+  SELECT CASE WHEN r IS NULL THEN NULL ELSE COALESCE(
+    (SELECT jsonb_object_agg(key, value)
+       FROM jsonb_each(r)
+      WHERE NOT public.ezlogs_is_sensitive_key(key)
+        AND NOT public.ezlogs_is_one_time_code_column(tbl, key)),
+    '{}'::jsonb) END
+$$;
+
 -- Version of the pattern lists above. BUMP IT whenever they change:
 -- triggers attached under another version ignore their precomputed
 -- column list (per-key check instead) and are re-attached by the next
 -- `install-triggers` run.
 CREATE OR REPLACE FUNCTION public.ezlogs_patterns_version() RETURNS text
   LANGUAGE sql IMMUTABLE
-AS $$ SELECT 'p3' $$;
+AS $$ SELECT 'p4' $$;
 
 CREATE OR REPLACE FUNCTION public.ezlogs_strip_sensitive(r jsonb) RETURNS jsonb
   LANGUAGE sql IMMUTABLE
@@ -361,8 +397,8 @@ BEGIN
       new_json := new_raw - TG_ARGV[1]::text[];
       fast_path := true;
     ELSE
-      old_json := public.ezlogs_strip_sensitive(old_raw);
-      new_json := public.ezlogs_strip_sensitive(new_raw);
+      old_json := public.ezlogs_strip_sensitive_row(old_raw, TG_TABLE_NAME);
+      new_json := public.ezlogs_strip_sensitive_row(new_raw, TG_TABLE_NAME);
     END IF;
 
     -- Prefer NEW's PK value when present (INSERT/UPDATE), fall back to
@@ -549,7 +585,8 @@ BEGIN
   -- the sensitive column names, and every column name in jsonb key
   -- order (what `to_jsonb(row)` keys come out as).
   SELECT COALESCE(array_agg(a.attname::text)
-                    FILTER (WHERE public.ezlogs_is_sensitive_key(a.attname)), '{}'),
+                    FILTER (WHERE public.ezlogs_is_sensitive_key(a.attname)
+                               OR public.ezlogs_is_one_time_code_column(target_table, a.attname)), '{}'),
          ARRAY(SELECT jsonb_object_keys(jsonb_object_agg(a.attname, NULL::int)))
     INTO sensitive_columns, all_columns
     FROM pg_attribute a

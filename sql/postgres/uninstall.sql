@@ -63,6 +63,7 @@ BEGIN
      WHERE p.pronamespace = 'public'::regnamespace
        AND p.proname IN ('ezlogs_audit_trigger', 'ezlogs_audit_overflow', 'ezlogs_track', 'ezlogs_untrack',
                          'ezlogs_is_sensitive_key', 'ezlogs_patterns_version', 'ezlogs_strip_sensitive',
+                         'ezlogs_is_one_time_code_column', 'ezlogs_strip_sensitive_row',
                          'ezlogs_statement_tag', 'ezlogs_request_correlation_id', 'ezlogs_cap_values',
                          'ezlogs_cap_row')
   LOOP
