@@ -82,6 +82,7 @@ export const transport = {
 
       if (response.status >= 200 && response.status < 300) {
         logger.debug(`Transport send succeeded (${response.status})`);
+        if (response.status === 207) await reportRefusedEvents(response);
         noteSendResult(true);
         return "success";
       }
@@ -103,6 +104,41 @@ export const transport = {
     }
   },
 };
+
+// A 207 is a post EZLogs answered but kept only part of (or none): its events are not sent again (they
+// would be refused again), so the first refusal is written to the app's log, at the first one in a process
+// and then at most once an hour. The server's words name a rule, never a value from the event. Pinned to
+// globalThis like the logger's state (one clock for every bundle copy).
+const REFUSED_LOGGED_KEY = Symbol.for("ezlogs-nextjs:refused-logged-at");
+export const REFUSED_LOG_MS = 3_600_000;
+
+async function reportRefusedEvents(response: Response): Promise<void> {
+  try {
+    const g = globalThis as unknown as Record<symbol, number | undefined>;
+    const now = Date.now();
+    const last = g[REFUSED_LOGGED_KEY];
+    if (last !== undefined && now - last < REFUSED_LOG_MS) return;
+    g[REFUSED_LOGGED_KEY] = now;
+
+    const body = (await response.json()) as { created?: unknown; errors?: unknown };
+    const errors = Array.isArray(body?.errors) ? body.errors : [];
+    const firstEntry = errors[0] as { messages?: unknown } | undefined;
+    const first = Array.isArray(firstEntry?.messages) ? firstEntry.messages[0] : undefined;
+    const created = Number(body?.created) || 0;
+    logger.error(
+      `Transport: EZLogs kept ${created} event(s) of a post and refused ${errors.length}` +
+        (first !== undefined ? `, the first because: ${String(first).slice(0, 300)}` : "") +
+        ". Update ezlogs-nextjs; if it stays, write to hello@ezlogs.io (written once an hour at most)",
+    );
+  } catch {
+    // a body we can't read never fails the send
+  }
+}
+
+/** Test-only: forget when a refusal was last logged. */
+export function resetRefusedLog(): void {
+  delete (globalThis as unknown as Record<symbol, number | undefined>)[REFUSED_LOGGED_KEY];
+}
 
 function stripTrailingSlash(url: string): string {
   return url.endsWith("/") ? url.slice(0, -1) : url;

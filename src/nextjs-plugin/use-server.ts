@@ -10,3 +10,9 @@
 // shortcut: "use server" must be the first statement; after another directive ("use strict"; "use server")
 // the module is not wrapped, as Next would allow. Widen when an app reports one.
 export const FILE_LEVEL_USE_SERVER = /^(?:[\uFEFF \t\r\n]|\/\/[^\n]*\n|\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\/)*["']use server["']/;
+
+// A file that may hold an inline Server Action: a function whose body opens with "use server" (a server
+// component's `<form action={async () => { "use server"; … }}>`), wherever the component lives (app/ui/
+// sidenav.tsx as much as a page.tsx). A cheap gate for Turbopack's content condition and the loader; the
+// loader's parser decides which functions really open with the directive.
+export const MAY_HOLD_USE_SERVER = /"use server"|'use server'/;

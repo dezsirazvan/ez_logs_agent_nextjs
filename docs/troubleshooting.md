@@ -52,10 +52,14 @@ covers `POST`, remove it.
 
 ## Inline `"use server"` action not captured
 
-The auto-wrap only fires on Next's conventional route filenames:
-`page`, `layout`, `template`, `loading`, `error`, `default`,
-`not-found`. If your inline action lives elsewhere, either move it
-or wrap it manually with `captureServerAction`.
+The auto-wrap finds an inline action (a function whose body opens with
+`"use server"`) in any server file of the app, from 0.4.38 (before, only
+in `page`, `layout`, `template`, `loading`, `error`, `default` and
+`not-found` files). It needs a name: a named function (`async function
+save()`, `const save = async () =>`), or an anonymous one whose first
+statement calls something (`await signOut()` reads "signOut"). Next.js
+15.0 to 15.2 with Turbopack in development do not wrap inline actions at
+all. Otherwise wrap it manually with `captureServerAction`.
 
 ## HTTP 401 from the EZLogs server
 

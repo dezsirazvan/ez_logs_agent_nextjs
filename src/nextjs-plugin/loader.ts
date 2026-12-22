@@ -24,7 +24,7 @@
 // need it.
 
 import { INSTRUMENTED_IMPORTS } from "./instrumented-imports.js";
-import { FILE_LEVEL_USE_SERVER } from "./use-server.js";
+import { FILE_LEVEL_USE_SERVER, MAY_HOLD_USE_SERVER } from "./use-server.js";
 import { existsSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 
@@ -172,7 +172,11 @@ function loaderImpl(this: PitchContext, source: string): string {
     // A module of Server Actions outside the app (a workspace package) is left alone on both sides: the
     // import the wrap adds may not resolve from there (pnpm), as webpack's rule keeps to the project too.
     if (useServer && !insideAnApp(this.resourcePath)) return source;
-    kind = useServer ? "server-action" : "instrumented-imports";
+    // A server file that may hold an inline action (the rule's other server-only half): the import pass and the
+    // inline rewrite, which leaves a file whose functions never open with "use server" as it is. In the app only,
+    // as above.
+    const inline = !useServer && MAY_HOLD_USE_SERVER.test(source) && insideAnApp(this.resourcePath);
+    kind = useServer ? "server-action" : inline ? "inline-server-action" : "instrumented-imports";
   }
   const routeModulePath = computeRouteModulePath(this.resourcePath, kind);
 
@@ -211,6 +215,9 @@ function loaderImpl(this: PitchContext, source: string): string {
     return rewriteServerActionFile(source);
   }
   if (kind === "inline-server-action") {
+    // A module of Server Actions is the server-action rule's (Webpack runs both rules on it): an import added
+    // above its "use server" would end the directive there, and the two builds' action ids would differ.
+    if (FILE_LEVEL_USE_SERVER.test(source)) return source;
     return rewriteInlineServerActions(source, this.resourcePath);
   }
   return rewriteAppRoute(source, routeModulePath);

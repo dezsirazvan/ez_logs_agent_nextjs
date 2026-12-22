@@ -57,7 +57,7 @@ Next 14, Turbopack from 15), on: Node 18 with Next 14 and 15; Node 20 with Next 
 Node 22 with Next 14, 15 and 16; Node 24 with Next 16 (each the newest release of that line). On Next.js 14, run the
 dev server without `--turbo`: Next 14's Turbopack beta also builds `instrumentation.ts` for the Edge runtime
 and fails there on `pg`. On Next.js 15.0 to 15.2 with Turbopack in development, inline `"use server"`
-functions in page files, Server Action modules outside an `actions/` folder, and job or Supabase clients
+functions (in any server file), Server Action modules outside an `actions/` folder, and job or Supabase clients
 are not instrumented (those Turbopack versions cannot match a file by its content); the production build
 captures them.
 

@@ -563,6 +563,12 @@ export async function onRequestError(error: unknown, request: RequestErrorReques
       excludedVariableKeys: configuration().excludedGraphqlVariableKeys,
     });
     const name = error instanceof Error ? error.name : "Error";
+    // Who opened the page, read from the request's own cookies as the middleware's record of it does (the same
+    // actorFromRequest hook): the failure is that person's, never "Nobody named".
+    const actor = await runWithActorScope(async () => {
+      await maybeRunActorHookFromPages({ headers: request.headers ?? {} });
+      return getCurrentActor();
+    });
     pushEvent(
       buildEvent({
         source_type: "http_request",
@@ -570,7 +576,7 @@ export async function onRequestError(error: unknown, request: RequestErrorReques
         outcome: "failure",
         correlation_id: correlationId,
         resource_ids: [],
-        context: null,
+        context: actor ? { actor } : null,
         duration_ms: null,
         error_message: `${name}: the page failed to render`,
         timestamp: new Date(),

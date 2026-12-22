@@ -4,6 +4,23 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.38] — 2026-12-22
+
+### Fixed
+- **A post EZLogs kept only part of is written to the app's log.** A 207 (some or all events refused) counted as
+  sent with no word anywhere. The first refusal's reason (a rule of EZLogs', never a value from the event) is now
+  logged at the first one in a process, then at most once an hour. Refusals with another status were already
+  logged. Wire format unchanged. Same as ez_logs_agent 0.2.45.
+- **An inline Server Action is captured wherever its component lives.** A server component's
+  `<form action={async () => { "use server"; await signOut() }}>` was wrapped only in a route file (`page`,
+  `layout`, …); the same action in a component of its own (the Next.js course's `app/ui/dashboard/sidenav.tsx`)
+  ran unseen, so a sign-out never reached the activity log. Found by the file's content now, in any of the
+  project's server files (Webpack and Turbopack); a file whose functions never open with the directive is left
+  as it is, and a workspace package's file is left alone as before.
+- **A page that crashed names who opened it.** `onRequestError` runs the app's `actorFromRequest` on the
+  request's own cookies, as the middleware's record of the same page load does, so the failed page is that
+  person's, not "Nobody named".
+
 ## [0.4.37] — 2026-12-21
 
 ### Security

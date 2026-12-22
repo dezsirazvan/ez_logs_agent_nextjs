@@ -116,7 +116,7 @@ at build time. Both Webpack and Turbopack are supported.
 | `middleware.{ts,tsx,js,jsx}` (root + `src/`) | `middleware` | Your `middleware.ts` (correlation seeding) |
 | `proxy.{ts,tsx,js,jsx}` (root + `src/` only) | `proxy` | Next 16's `proxy.ts` (`export function proxy` or a default export), same as middleware |
 | `actions/**/*`, `app/**/actions.{ts,tsx}`, `app/**/actions/**/*` | `server-action` | File-level `"use server"` modules |
-| `app/**/{page,layout,template,loading,error,default,not-found}.{ts,tsx,js,jsx}` | `inline-server-action` | Inline `"use server"` actions inside RSC components |
+| Any server file of the app holding `"use server"` (outside `node_modules`) | `inline-server-action` | Inline `"use server"` actions inside server components, wherever they live (a page or a sidebar component) |
 | Any other server file that imports an instrumented library | `instrumented-imports` | Library imports (below) |
 
 Every server file the plugin reaches (all of the above, and any other

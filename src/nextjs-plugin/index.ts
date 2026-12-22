@@ -24,7 +24,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import { INSTRUMENTED_IMPORT_CONTENT } from "./instrumented-imports.js";
-import { FILE_LEVEL_USE_SERVER } from "./use-server.js";
+import { FILE_LEVEL_USE_SERVER, MAY_HOLD_USE_SERVER } from "./use-server.js";
 
 interface NextConfig {
   webpack?: (
@@ -87,21 +87,6 @@ interface WebpackContext {
   buildId: string;
   config: NextConfig;
 }
-
-// Next.js's closed set of route-filename conventions. Every file
-// matching one of these names under `app/` (or `src/app/`) is
-// dispatched by Next's runtime — never imported by sibling code —
-// so it's safe to apply the inline-action loader without triggering
-// Turbopack's path-doubling bug.
-const INLINE_ROUTE_FILENAMES = [
-  "page",
-  "layout",
-  "template",
-  "loading",
-  "error",
-  "default",
-  "not-found",
-] as const;
 
 /**
  * Generic over the caller's own config type, so the result is exactly
@@ -344,50 +329,24 @@ function mergeTurbopackConfig(
       };
     }
 
-    // Inline `"use server"` actions inside RSC route files. Scoping
-    // to Next's closed set of route filenames (page/layout/template/
-    // loading/error/default/not-found) keeps the glob narrow, AND a
-    // content condition restricts the rule to files that actually
-    // contain `"use server"`. Without the content gate, Turbopack
-    // wires this loader chain onto every `page.tsx` in the project —
-    // and the mere presence of a loader chain on `page.tsx` triggers
-    // the path-doubling bug (`./page.tsx.tsx`), even when the loader
-    // returns its input unchanged. Verified live against
-    // nextjs-auth-starter on 2026-05-10: narrow glob alone, and
-    // narrow glob + dropping `as`, both still hit the bug. The
-    // content condition ducks the bug entirely by skipping rule
-    // registration on the affected files.
-    //
-    // We also OMIT `as: "*.${ext}"` here: the inline-action transform
-    // only adds existing syntax (function calls, async/await, an
-    // import), so the output doesn't need to re-enter TS compilation.
-    for (const inlineFilename of INLINE_ROUTE_FILENAMES) {
-      ezlogsRules[`**/{app,src/app}/**/${inlineFilename}.${ext}`] = {
-        condition: {
-          all: [{ not: "browser" }, { content: /"use server"|'use server'/ }],
-        },
-        loaders: [
-          {
-            loader: loaderPath,
-            options: { kind: "inline-server-action" },
-          },
-        ],
-      };
-    }
-
     // Any other server file that imports an instrumented library (a
     // queue / workflow client, a serve() wrapper, a Supabase factory),
-    // and a module of Server Actions wherever it lives (a feature folder),
+    // a module of Server Actions wherever it lives (a feature folder),
     // found by its file-level "use server" (both sides, like the actions
     // folders above; one in an actions folder may match both rules, and
     // either gives the same rewrite: no exclusion by path, which would
-    // depend on how Turbopack spells the path). One rule with either condition: Next before 16
-    // refuses a list of rules under one glob and runs only one of two
-    // rules that match the same file. The loader tells the two apart by
-    // the same pattern ("server-file"). The content conditions keep the
-    // rule off every other file (a loader chain on unrelated files
-    // triggers Turbopack's path-doubling bug, see above), and no `as`:
-    // the rewrite only adds plain JS. The import half leaves out files
+    // depend on how Turbopack spells the path), and a server file that
+    // may hold an inline Server Action (a component's
+    // `action={async () => { "use server"; … }}`), wherever it lives: by
+    // its content, never its name (a sidebar component holds the sign-out
+    // as often as a page does). One rule with any of the conditions: Next
+    // before 16 refuses a list of rules under one glob and runs only one
+    // of two rules that match the same file. The loader tells the kinds
+    // apart by the same patterns ("server-file"). The content conditions
+    // keep the rule off every other file: a loader chain on an unrelated
+    // file (even one returning its input unchanged) made Turbopack
+    // double-append the extension (`./page.tsx.tsx`). No `as`: the
+    // rewrite only adds plain JS. The server-only halves leave out files
     // another rule above owns: those rules run the same import pass.
     ezlogsRules[`**/*.${ext}`] = {
       condition: {
@@ -397,6 +356,7 @@ function mergeTurbopackConfig(
             any: [
               { content: FILE_LEVEL_USE_SERVER },
               { all: [{ not: "browser" }, { content: INSTRUMENTED_IMPORT_CONTENT }, { not: { any: ownedByOtherRules(wrapProxy) } }] },
+              { all: [{ not: "browser" }, { content: MAY_HOLD_USE_SERVER }, { not: { any: ownedByOtherRules(wrapProxy) } }] },
             ],
           },
         ],
@@ -489,15 +449,16 @@ function installLoaders(
 
   newRules.push(...serverActionRules(projectDir, extPattern, loaderPath));
 
-  // Inline `"use server"` actions inside RSC route files. Anchored on
-  // Next's closed set of conventional filenames (page/layout/template/
-  // loading/error/default/not-found) so the rule never fires on a
-  // file that could be imported by a sibling component.
+  // Inline `"use server"` actions (a function whose body opens with the
+  // directive) in any of the project's server files: a server component
+  // holds them wherever it lives (app/ui/sidenav.tsx as much as a
+  // page.tsx). The loader returns a file without the directive unchanged
+  // at once (a substring check). Server compilation only: Next refuses an
+  // inline action in a client component, so the browser never has one.
   newRules.push({
-    test: new RegExp(
-      `[/\\\\](${INLINE_ROUTE_FILENAMES.join("|")})\\.(${extPattern})$`,
-    ),
-    include: [appDir, srcAppDir],
+    test: new RegExp(`\\.(${extPattern})$`),
+    include: [projectDir],
+    exclude: /[\\/]node_modules[\\/]/,
     use: [
       {
         loader: loaderPath,
@@ -615,12 +576,6 @@ function ownedByOtherRules(wrapProxy: boolean): TurbopackCondition[] {
     // A module of Server Actions, wherever it lives, belongs to a Server Action rule; any other server file
     // (a queue helper in actions/ importing bullmq) keeps the import pass of the catch-all.
     { content: FILE_LEVEL_USE_SERVER },
-    {
-      all: [
-        { path: new RegExp(`(^|${sep})app${sep}(.*${sep})?(${INLINE_ROUTE_FILENAMES.join("|")})${ext}`) },
-        { content: /"use server"|'use server'/ },
-      ],
-    },
   ];
   if (wrapProxy) owned.push({ path: new RegExp(`(^|${sep})proxy${ext}`) });
   return owned;
