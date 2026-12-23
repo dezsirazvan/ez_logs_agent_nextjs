@@ -43,8 +43,10 @@ own rules; if you've customized `next.config.js` with your own
 
 Sign-in routes (`/api/auth/*`, `*/login*`, `*/sign-in*`, `*/signin*`,
 `/session*`) are excluded for **GET / HEAD only** (a sign-out route is
-never excluded, whatever its method): page loads, session polls and OAuth callbacks
-would otherwise flood the dashboard. POSTs (sign-in, sign-up,
+never excluded, whatever its method, and neither are the links that sign
+someone in: `GET /api/auth/callback/<provider>`, Better Auth's
+`/api/auth/oauth2/callback/<id>` and `/api/auth/magic-link/verify`): page
+loads and session polls would otherwise flood the dashboard. POSTs (sign-in, sign-up,
 sign-out, failed logins) ARE captured, with passwords and tokens
 filtered. `/api/auth/session`, `/csrf`, `/providers` and `/_log` are
 skipped on every method. If you've added your own exclusion that

@@ -7,6 +7,18 @@ Earlier releases (0.1.x) were not tracked in a changelog.
 ## [0.4.38] — 2026-12-22
 
 ### Fixed
+- **Signing in with a provider or a magic link is captured.** Every GET under `/api/auth/*` was skipped as plumbing,
+  the links that sign someone in too, so a person signing in with Google or GitHub on Auth.js or Better Auth left no
+  trace. Captured now: a provider's link back (`/api/auth/callback/<provider>`, Auth.js's email link included),
+  Better Auth's generic OAuth one (`/api/auth/oauth2/callback/<id>`) and its magic link (`/api/auth/magic-link/verify`);
+  their `code`, `state` and `token` are filtered like any auth route's. Session polls, CSRF, provider lists, the
+  sign-in page and Better Auth's `verify-email` stay skipped.
+- **A sign-in by link names who signed in.** An OAuth callback, a magic link or an email link that signs someone in
+  is a GET: the agent asked the app's `actorFromRequest` again with the cookies the response set only on a POST, so
+  such a link named no one. With the server of 2026-12-23 it reads "Signed in", named (or "Submitted sign-in" when
+  nothing shows it worked, as a Rails app's OmniAuth callback does). A GET is now asked again too when it set a cookie named like a session's (`session`,
+  `auth`, `token` in its name); a page that sets a locale or a consent cookie costs nothing more, and a HEAD never
+  asks again. Same as ez_logs_agent 0.2.46 naming the account a Devise link confirms or unlocks.
 - **A post EZLogs kept only part of is written to the app's log.** A 207 (some or all events refused) counted as
   sent with no word anywhere. The first refusal's reason (a rule of EZLogs', never a value from the event) is now
   logged at the first one in a process, then at most once an hour. Refusals with another status were already

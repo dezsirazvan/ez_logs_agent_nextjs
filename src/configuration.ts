@@ -271,7 +271,7 @@ export type DatabaseReader = (
  */
 export type ExcludedPathPattern =
   | string
-  | { readonly path: string; readonly methods: readonly string[] };
+  | { readonly path: string; readonly methods: readonly string[]; readonly except?: readonly string[] };
 
 export const DEFAULT_EXCLUDED_PATHS: readonly ExcludedPathPattern[] = Object.freeze([
   // Next.js / Vercel infrastructure noise
@@ -280,11 +280,19 @@ export const DEFAULT_EXCLUDED_PATHS: readonly ExcludedPathPattern[] = Object.fre
   // ezlogs-nextjs/page-views: its own route records the page view; the request itself is plumbing.
   "/api/ezlogs/*",
   "/__nextjs_*",
-  // NextAuth.js / Auth.js — skip session-refresh polls and CSRF/provider
-  // metadata GETs (high-frequency, no business meaning), but CAPTURE
-  // POSTs (callbacks, signin, signout, register). The POSTs are the
-  // actual auth events users care about; the GETs are pure plumbing.
-  Object.freeze({ path: "/api/auth/*", methods: ["GET", "HEAD"] }),
+  // NextAuth.js / Auth.js / Better Auth — skip session-refresh polls and
+  // CSRF/provider metadata GETs (high-frequency, no business meaning), but
+  // CAPTURE POSTs (callbacks, signin, signout, register) and the links
+  // that sign someone in when opened: a provider's link back
+  // (`GET /api/auth/callback/google`, Better Auth's generic OAuth
+  // `/api/auth/oauth2/callback/<id>`) and Better Auth's magic link, as a
+  // Rails app's OmniAuth callback is. Their `code`, `state` and `token`
+  // are filtered like any auth route's.
+  Object.freeze({
+    path: "/api/auth/*",
+    methods: ["GET", "HEAD"],
+    except: ["/api/auth/callback/*", "/api/auth/oauth2/callback/*", "/api/auth/magic-link/verify"],
+  }),
   // Generic infrastructure
   "/health*",
   "/api/health",

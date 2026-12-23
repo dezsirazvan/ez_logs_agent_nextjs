@@ -2707,6 +2707,7 @@ function isExcludedPath(path: string, method?: string | null): boolean {
     // the method match. NextAuth uses this to skip session-refresh GETs
     // while still capturing POST callbacks.
     if (!pathMatches(path, pattern.path)) continue;
+    if (pattern.except?.some((kept) => pathMatches(path, kept))) continue;
     if (pattern.methods.some((m) => m.toUpperCase() === normalizedMethod)) {
       return true;
     }
@@ -2930,12 +2931,17 @@ function describeError(error: unknown): string {
  *   the Pulse Agent view has something to anchor on.
  * - No hook actor, no UA match       -> leave the scope empty.
  */
+// A cookie name a sign-in library gives its session: better-auth.session_token, authjs.session-token,
+// next-auth.session-token, sb-<ref>-auth-token, an app's own "session" or "auth" cookie.
+const SESSION_COOKIE = /session|auth|token/i;
+
 /**
  * A sign-in: the actor hook ran before the handler, when the session cookie did not exist yet,
  * so the request read "Signed in" by nobody. When the hook found nobody, the request changes
- * something (not GET/HEAD) and the handler set cookies, the hook runs once more with the
- * request's cookies plus those, so the app's own hook names who signed in. It never replaces an
- * actor already set and never guesses: no answer from the hook leaves the request as it was.
+ * something (or is a GET that set a session-like cookie: a sign-in link) and the handler set
+ * cookies, the hook runs once more with the request's cookies plus those, so the app's own hook
+ * names who signed in. It never replaces an actor already set and never guesses: no answer from
+ * the hook leaves the request as it was.
  */
 async function retryActorHookWithNewCookies(
   base: Headers | null,
@@ -2945,7 +2951,11 @@ async function retryActorHookWithNewCookies(
 ): Promise<void> {
   const hook = configuration().actorFromRequest;
   if (!hook || getCurrentActor() || newCookies.length === 0) return;
-  if (method === "GET" || method === "HEAD") return;
+  if (method === "HEAD") return;
+  // A GET signs someone in only through a link (an OAuth callback, a magic link, an email verification that signs
+  // in): asked again only when it set a cookie named like a session's, so a page that sets a locale or a consent
+  // cookie never costs a session lookup.
+  if (method === "GET" && !newCookies.some(([name, value]) => value !== "" && SESSION_COOKIE.test(name))) return;
 
   const jar = new Map<string, string>();
   for (const part of (base?.get("cookie") ?? "").split(";")) {

@@ -501,9 +501,11 @@ server stitches them into a single action.
 **Automatic exclusions** (no config needed):
 `_next`, `_vercel`, `__nextjs_*`, health-checks, static assets, and
 auth plumbing: `GET` / `HEAD` on `/api/auth/*` and on any login /
-sign-in / signin / `/session*` path (page loads, session polls, OAuth
-and email-link callbacks; a sign-out route is never excluded, a
-`GET /logout` link included), plus
+sign-in / signin / `/session*` path (page loads, session polls,
+email-link callbacks; a sign-out route is never excluded, a
+`GET /logout` link included, and neither are the links that sign someone
+in: `GET /api/auth/callback/<provider>`, Better Auth's
+`/api/auth/oauth2/callback/<id>` and `/api/auth/magic-link/verify`), plus
 `/api/auth/session`, `/api/auth/csrf`, `/api/auth/providers` and
 `/api/auth/_log` on every method.
 
