@@ -109,13 +109,16 @@ export function buildHttpSourceData(
 const KEY_NAME = /[a-z0-9]_key$|[a-z0-9]Key$/;
 // A signed id (Rails' `find_signed`, "signedId") is a token, not a record's id.
 const SIGNED_NAME = /(?:^|_)signed(?:_|$)|signed[A-Z]/;
+// A code in an address grants something: an invite or join code ("/join/[code]"), a share or referral code.
+// Masked whatever its word; a harmless one ("countryCode") only loses its value.
+const CODE_NAME = /(?:^|_)code$|[a-z0-9]Code$/;
 
 function pathWithoutSecrets(path: string, params: unknown, userPatterns: readonly string[]): string {
   if (!params || typeof params !== "object" || Array.isArray(params)) return path;
   const secrets = new Set<string>();
   for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
     if (ID_KEY.test(key) && !SIGNED_NAME.test(key)) continue;
-    if (!(isSensitiveKey(key, userPatterns) || KEY_NAME.test(key) || SIGNED_NAME.test(key))) continue;
+    if (!(isSensitiveKey(key, userPatterns) || KEY_NAME.test(key) || SIGNED_NAME.test(key) || CODE_NAME.test(key))) continue;
     for (const v of Array.isArray(value) ? value : [value]) if (typeof v === "string" && v !== "") secrets.add(v);
   }
   if (secrets.size === 0) return path;

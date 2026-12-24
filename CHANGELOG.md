@@ -4,6 +4,13 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.41] — 2026-12-24
+
+### Fixed
+- **A code in the URL path is masked.** A dynamic segment named `code` or ending in `Code`/`_code`
+  (`/join/[code]`, `/i/[inviteCode]`) holds an invite, join, share or referral code; it was sent in the request's
+  `path`. It is now `[FILTERED]` there, whatever its word. A harmless one (`countryCode`) only loses its value.
+
 ## [0.4.40] — 2026-12-24
 
 ### Fixed
