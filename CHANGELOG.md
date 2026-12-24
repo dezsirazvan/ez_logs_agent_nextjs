@@ -7,6 +7,12 @@ Earlier releases (0.1.x) were not tracked in a changelog.
 ## [0.4.40] — 2026-12-24
 
 ### Fixed
+- **A secret in the URL path is masked.** A dynamic segment that carries a key or a token
+  (`/api/reset/[token]`) was hidden in `request_params` but sent as is in the request's `path`. A route handler's or
+  Server Action's path segment is now `[FILTERED]` when a parameter with a secret's name (the built-in list and
+  `excludedVariableKeys`) or a name ending in "key" (`botKey`) holds exactly that value; a parameter named as an id
+  (`id`, `authorId`) is kept (a signed id, `signedId`, is masked), and so is every other segment. Not yet for pages and page views (no parameter
+  names there). Same rule as ez_logs_agent 0.2.47.
 - **A Supabase sign-in is proven.** A `signInWithPassword` in a Server Action, or a callback route's
   `exchangeCodeForSession`, named the person through the late Supabase lookup, so the actor hook was never asked
   again and the request carried no `signed_in`: the server could not tell it from someone already signed in. When the

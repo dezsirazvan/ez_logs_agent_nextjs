@@ -276,8 +276,8 @@ export function scrubSecretsInText(
   text: string,
   options: { emails?: boolean; segments?: boolean } = {},
 ): string {
-  // segments: false for the event's own request or outbound `path` (titles read its ids; a token in a
-  // route is a known limit until agents send the route pattern).
+  // segments: false for the event's own request or outbound `path` (titles read its ids; a segment that
+  // carries a secret parameter is masked by name before, source-data.ts pathWithoutSecrets).
   const cut = options.segments === false ? (p: string) => p : maskSegments;
   let out = text;
   if (out.includes("://")) out = out.replace(URL_PATTERN, (_m, scheme: string, rest: string) => scheme + cut(rest));
@@ -375,7 +375,7 @@ const GENERATED_TOKEN = /^(?=[^a-z]*[a-z])(?=[^A-Z]*[A-Z])(?=\D*\d)[A-Za-z0-9_-]
 
 // A key naming an id ("id", "user_id", "userId", "order_ids"): its value is a record's id (a Clerk
 // "user_2NNE…" or Stripe "cus_…" id says which record a job ran on), never masked.
-const ID_KEY = /(?:^|_)ids?$|[a-z0-9]Ids?$/;
+export const ID_KEY = /(?:^|_)ids?$|[a-z0-9]Ids?$/;
 
 // A hex secret (an invitation or reset token, 32+ hex digits) has no upper case for GENERATED_TOKEN to see.
 const HEX_TOKEN = /^(?=\D*\d)[0-9a-fA-F]{32,}$/;

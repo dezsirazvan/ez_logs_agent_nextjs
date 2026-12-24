@@ -13,7 +13,7 @@
  */
 
 import { currentScope } from "../correlation.js";
-import { isSensitiveKey, sanitizeRequestParams, scrubSecretsInText } from "./sanitize.js";
+import { ID_KEY, isSensitiveKey, sanitizeRequestParams, scrubSecretsInText } from "./sanitize.js";
 
 export interface HttpCaptureInput {
   method: string;
@@ -53,7 +53,7 @@ export function buildHttpSourceData(
 
   const source: Record<string, unknown> = {
     method: input.method,
-    path: input.url.pathname,
+    path: pathWithoutSecrets(input.url.pathname, input.rawParams, input.excludedVariableKeys),
     status_code: input.statusCode,
     controller,
     action,
@@ -96,6 +96,41 @@ export function buildHttpSourceData(
   }
 
   return compact(source);
+}
+
+/**
+ * The path with each segment that carries a secret parameter masked ("/api/reset/[token]",
+ * "/rooms/2/[botKey]/messages"): a dynamic segment's value arrives among the params under its name,
+ * so a segment is a secret in the path when that parameter is hidden in `request_params`, or when its
+ * name ends in the word "key" ("botKey", "bot_key"). A parameter named as an id ("id", "authorId") is a
+ * record's id, which titles read, whatever word it contains; a signed id is not. Whole segments only. Same rule as
+ * ez_logs_agent (its path parameters).
+ */
+const KEY_NAME = /[a-z0-9]_key$|[a-z0-9]Key$/;
+// A signed id (Rails' `find_signed`, "signedId") is a token, not a record's id.
+const SIGNED_NAME = /(?:^|_)signed(?:_|$)|signed[A-Z]/;
+
+function pathWithoutSecrets(path: string, params: unknown, userPatterns: readonly string[]): string {
+  if (!params || typeof params !== "object" || Array.isArray(params)) return path;
+  const secrets = new Set<string>();
+  for (const [key, value] of Object.entries(params as Record<string, unknown>)) {
+    if (ID_KEY.test(key) && !SIGNED_NAME.test(key)) continue;
+    if (!(isSensitiveKey(key, userPatterns) || KEY_NAME.test(key) || SIGNED_NAME.test(key))) continue;
+    for (const v of Array.isArray(value) ? value : [value]) if (typeof v === "string" && v !== "") secrets.add(v);
+  }
+  if (secrets.size === 0) return path;
+  return path
+    .split("/")
+    .map((seg) => (secrets.has(decodeSegment(seg)) ? "[FILTERED]" : seg))
+    .join("/");
+}
+
+function decodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
 }
 
 function resolveControllerAction(input: HttpCaptureInput): {
