@@ -4,6 +4,19 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.39] — 2026-12-24
+
+### Fixed
+- **Better Auth's email verification link is captured.** `GET /api/auth/verify-email` was skipped with the other
+  auth plumbing, the account's row change with it, so a person confirming their email left no trace (a Rails app's
+  Devise confirmation and a Supabase app's read "Confirmed email"). It is captured now, its `token` filtered like any
+  auth route's; with the server of 2026-12-24 it reads "Confirmed email" when the account's row was saved,
+  "Opened email confirmation link" when nothing shows it, and "Email confirmation link didn't work" when refused.
+- **A route built in a container keeps its own name.** The route's module was read from the first `/app/` in its
+  file's path, so a build in a container's `/app` (`WORKDIR /app`) named every route "app/app/api/…", and the server
+  could not match it to its address (a sign-in link read "Viewed auth"). It is read below the project's root now.
+  Such an app's titles and record ids now read from its routes, so a kind of action keyed by a route may get a new key.
+
 ## [0.4.38] — 2026-12-22
 
 ### Fixed

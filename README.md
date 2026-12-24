@@ -505,7 +505,8 @@ sign-in / signin / `/session*` path (page loads, session polls,
 email-link callbacks; a sign-out route is never excluded, a
 `GET /logout` link included, and neither are the links that sign someone
 in: `GET /api/auth/callback/<provider>`, Better Auth's
-`/api/auth/oauth2/callback/<id>` and `/api/auth/magic-link/verify`), plus
+`/api/auth/oauth2/callback/<id>` and `/api/auth/magic-link/verify`, and its email
+verification link `/api/auth/verify-email`), plus
 `/api/auth/session`, `/api/auth/csrf`, `/api/auth/providers` and
 `/api/auth/_log` on every method.
 

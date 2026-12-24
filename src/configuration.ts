@@ -286,12 +286,13 @@ export const DEFAULT_EXCLUDED_PATHS: readonly ExcludedPathPattern[] = Object.fre
   // that sign someone in when opened: a provider's link back
   // (`GET /api/auth/callback/google`, Better Auth's generic OAuth
   // `/api/auth/oauth2/callback/<id>`) and Better Auth's magic link, as a
-  // Rails app's OmniAuth callback is. Their `code`, `state` and `token`
-  // are filtered like any auth route's.
+  // Rails app's OmniAuth callback is, and Better Auth's email verification
+  // link, as a Rails app's Devise confirmation link is. Their `code`,
+  // `state` and `token` are filtered like any auth route's.
   Object.freeze({
     path: "/api/auth/*",
     methods: ["GET", "HEAD"],
-    except: ["/api/auth/callback/*", "/api/auth/oauth2/callback/*", "/api/auth/magic-link/verify"],
+    except: ["/api/auth/callback/*", "/api/auth/oauth2/callback/*", "/api/auth/magic-link/verify", "/api/auth/verify-email"],
   }),
   // Generic infrastructure
   "/health*",

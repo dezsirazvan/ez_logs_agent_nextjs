@@ -178,14 +178,13 @@ function loaderImpl(this: PitchContext, source: string): string {
     const inline = !useServer && MAY_HOLD_USE_SERVER.test(source) && insideAnApp(this.resourcePath);
     kind = useServer ? "server-action" : inline ? "inline-server-action" : "instrumented-imports";
   }
-  const routeModulePath = computeRouteModulePath(this.resourcePath, kind);
-
   // Every server file gets its library imports instrumented, whichever
   // rule matched it. Idempotent, so a file two rules match is rewritten
   // once. The root middleware / proxy is the exception: Next runs it
   // before every request (on the edge runtime for middleware), and it
   // starts no jobs.
   const root = (options.projectDir as string | undefined) ?? this.rootContext ?? process.cwd();
+  const routeModulePath = computeRouteModulePath(this.resourcePath, kind, root);
   const rootEntry =
     isRootEntryFile(this.resourcePath, root, "middleware") || isRootEntryFile(this.resourcePath, root, "proxy");
   // A Server Action rule also runs in the browser build (the action ids must match): there it may only
@@ -1404,8 +1403,11 @@ function readOptions(ctx: PitchContext): Record<string, unknown> {
   return {};
 }
 
-function computeRouteModulePath(resourcePath: string, kind: string): string {
-  const normalized = resourcePath.split(sep).join("/");
+function computeRouteModulePath(resourcePath: string, kind: string, root: string): string {
+  // The route's place in the project, read below its root (and its src/): a build in a container's /app
+  // ("/app/app/api/users/route.ts") would otherwise read the container's folder as the route's "app/".
+  const rel = relative(root, resourcePath).split(sep).join("/");
+  const normalized = rel && !rel.startsWith("../") && rel !== ".." ? `/${rel.replace(/^src\//, "")}` : resourcePath.split(sep).join("/");
 
   if (kind === "pages-api") {
     const match = normalized.match(/\/pages\/api\/(.+)$/);
