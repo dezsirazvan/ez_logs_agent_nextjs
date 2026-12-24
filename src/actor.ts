@@ -17,7 +17,7 @@
 import { logger } from "./logger.js";
 import { createScopedStorage } from "./edge-fallback.js";
 import { configuration, type ActorContext } from "./configuration.js";
-import { scopeExpired } from "./correlation.js";
+import { currentScope, scopeExpired } from "./correlation.js";
 
 export type { ActorContext } from "./configuration.js";
 
@@ -57,6 +57,8 @@ export function setActor(input: unknown): ActorContext | null {
 interface ActorSourceSlot {
   clients?: unknown[];
   tried?: boolean;
+  /** The actor came from the Supabase lookup, a signed-in (never anonymous) person. */
+  supabasePerson?: boolean;
 }
 const sourceStorage = createScopedStorage<ActorSourceSlot>(
   Symbol.for("ezlogs-nextjs:actor-source-storage"),
@@ -89,36 +91,78 @@ export function runWithActorScope<R>(
 /** Longest the request waits for Supabase Auth to name its person. */
 export const SUPABASE_ACTOR_DEADLINE_MS = 1_500;
 
-export async function maybeExtractSupabaseActor(): Promise<void> {
+/** Supabase's own session cookie: `sb-<project ref>-auth-token`, chunked as `.0`, `.1`, … when large. */
+const SUPABASE_SESSION_COOKIE = /^sb-[^=]+-auth-token(\.\d+)?$/;
+
+/** Whether a Cookie header carries a Supabase session cookie with a value. */
+export function hasSupabaseSessionCookie(cookieHeader: string | null | undefined): boolean {
+  return (cookieHeader ?? "").split(";").some((part) => {
+    const eq = part.indexOf("=");
+    return eq > 0 && isSupabaseSession(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+  });
+}
+
+function isSupabaseSession(name: string, value: string): boolean {
+  return SUPABASE_SESSION_COOKIE.test(name) && value !== "";
+}
+
+/** The cookies a request came with (its Cookie header) and those its handler set ([name, value]; cleared: ""). */
+export interface RequestCookies {
+  before: string | null;
+  after: ReadonlyArray<readonly [string, string]>;
+}
+
+/**
+ * `cookies`, when the caller knows them. A request that came with no Supabase session cookie, set one, and whose
+ * Supabase lookup names a signed-in person signed that person in (a `signInWithPassword` in a Server Action, a
+ * callback route's `exchangeCodeForSession`): sent as `signed_in`, the proof the Rails gem sends from Warden. A
+ * refreshed session came with its cookie, an anonymous sign-in names a guest, and an app that names its cookie
+ * otherwise never shows one: none counts. The session it set is asked about even after an earlier lookup found
+ * nobody, and proves the sign-in even when an earlier lookup (a job enqueued in the action) named the person.
+ */
+export async function maybeExtractSupabaseActor(cookies?: RequestCookies): Promise<void> {
   const config = configuration();
   if (!config.actorFromSupabase) return;
-  if (getCurrentActor()) return; // user-supplied hook already populated it
-  // Asked already with no user, and no new client since: skip getUser().
   const slot = currentActorSource();
-  if (slot?.tried) return;
-
+  let setHere = false;
   try {
-    // Lazy import so non-Supabase apps don't pay the cost.
-    const mod = await import("./db/supabase.js");
-    // The agent's own call: never recorded as the app's outside call.
-    const { runInternal } = await import("./http/outbound-capture.js");
-    // A slow or unreachable Supabase Auth never holds the response: past the
-    // deadline the action is recorded without a named actor. The lookup itself
-    // finishes on its own (its errors are swallowed).
-    const lookup = runInternal(() => mod.tryExtractSupabaseActor());
-    lookup.catch(() => undefined);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const actor = await Promise.race([
-      lookup,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), SUPABASE_ACTOR_DEADLINE_MS);
-      }),
-    ]).finally(() => clearTimeout(timer));
-    if (slot) slot.tried = true;
-    if (actor) setActor(actor);
-  } catch (error) {
-    logger.debug(`actorFromSupabase failed: ${describe(error)}`);
+    setHere = !!cookies && !hasSupabaseSessionCookie(cookies.before) && cookies.after.some(([n, v]) => isSupabaseSession(n, v));
+  } catch {
+    setHere = false;
   }
+
+  // Asked already with no user and no new session since: skip getUser(). A user-supplied hook may have named them.
+  if (!getCurrentActor() && (!slot?.tried || setHere)) {
+    try {
+      // Lazy import so non-Supabase apps don't pay the cost.
+      const mod = await import("./db/supabase.js");
+      // The agent's own call: never recorded as the app's outside call.
+      const { runInternal } = await import("./http/outbound-capture.js");
+      // A slow or unreachable Supabase Auth never holds the response: past the
+      // deadline the action is recorded without a named actor. The lookup itself
+      // finishes on its own (its errors are swallowed).
+      const lookup = runInternal(() => mod.tryExtractSupabaseActor());
+      lookup.catch(() => undefined);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const found = await Promise.race([
+        lookup,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), SUPABASE_ACTOR_DEADLINE_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      if (slot) slot.tried = true;
+      if (found) {
+        const { anonymous, ...actor } = found;
+        setActor(actor);
+        if (slot) slot.supabasePerson = !anonymous;
+      }
+    } catch (error) {
+      logger.debug(`actorFromSupabase failed: ${describe(error)}`);
+    }
+  }
+
+  const scope = currentScope();
+  if (setHere && scope && slot?.supabasePerson && getCurrentActor()) scope.signedIn = true;
 }
 
 /**

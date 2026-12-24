@@ -82,12 +82,14 @@ interface SupabaseAuthLike {
 interface SupabaseClaims {
   sub?: unknown;
   email?: unknown;
+  is_anonymous?: unknown;
   user_metadata?: { full_name?: unknown; name?: unknown } | null;
 }
 
 interface SupabaseUser {
   id?: string;
   email?: string | null;
+  is_anonymous?: boolean;
   user_metadata?: { name?: string; full_name?: string };
 }
 
@@ -268,6 +270,8 @@ function registerActorSource(client: SupabaseClientLike): void {
 export async function tryExtractSupabaseActor(): Promise<{
   id: string;
   label?: string;
+  /** An anonymous sign-in's guest (`is_anonymous`): never sent, it tells a guest from a person. */
+  anonymous?: boolean;
 } | null> {
   const slot = currentActorSource();
   // In a scope, every client the request constructed, oldest first: the
@@ -284,7 +288,7 @@ export async function tryExtractSupabaseActor(): Promise<{
   return null;
 }
 
-async function userOf(client: SupabaseClientLike | null | undefined): Promise<{ id: string; label?: string } | null> {
+async function userOf(client: SupabaseClientLike | null | undefined): Promise<{ id: string; label?: string; anonymous?: boolean } | null> {
   const auth = client?.auth;
   if (!auth) return null;
   try {
@@ -293,17 +297,21 @@ async function userOf(client: SupabaseClientLike | null | undefined): Promise<{ 
     if (typeof auth.getClaims === "function") {
       const claims = await auth.getClaims().then((r) => r?.data?.claims, () => null);
       if (claims && typeof claims.sub === "string" && claims.sub) {
-        return withLabel(claims.sub, claims.user_metadata?.full_name, claims.user_metadata?.name, claims.email);
+        return guest(withLabel(claims.sub, claims.user_metadata?.full_name, claims.user_metadata?.name, claims.email), claims.is_anonymous);
       }
     }
     if (typeof auth.getUser !== "function") return null;
     const { data } = await auth.getUser();
     const user = data?.user;
     if (!user || typeof user.id !== "string" || !user.id) return null;
-    return withLabel(user.id, user.user_metadata?.full_name, user.user_metadata?.name, user.email);
+    return guest(withLabel(user.id, user.user_metadata?.full_name, user.user_metadata?.name, user.email), user.is_anonymous);
   } catch {
     return null;
   }
+}
+
+function guest<T extends object>(actor: T, isAnonymous: unknown): T & { anonymous?: boolean } {
+  return isAnonymous === true ? { ...actor, anonymous: true } : actor;
 }
 
 function withLabel(id: string, ...candidates: unknown[]): { id: string; label?: string } {

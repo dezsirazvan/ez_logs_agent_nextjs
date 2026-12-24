@@ -29,8 +29,11 @@ import { pushEvent } from "../pipeline/buffer.js";
 import { flushScheduler } from "../pipeline/flush-scheduler.js";
 import { isServerless, sendTrouble } from "../pipeline/serverless.js";
 import {
+  currentActorSource,
   getCurrentActor,
+  hasSupabaseSessionCookie,
   maybeExtractSupabaseActor,
+  type RequestCookies,
   runWithActorScope,
   setActor,
 } from "../actor.js";
@@ -178,7 +181,7 @@ export function captureRoute<TArgs extends unknown[], TResult extends Response |
             // Last chance to populate the actor — at this point any
             // Supabase client constructed during the handler is
             // registered, and its auth cookies have been read.
-            await maybeExtractSupabaseActor();
+            await maybeExtractSupabaseActor(await routeCookies((request as Request).headers?.get?.("cookie") ?? null, response));
             if (response) {
               await retryActorHookWithNewCookies(
                 (request as Request).headers ?? null,
@@ -259,7 +262,7 @@ export function captureRoute<TArgs extends unknown[], TResult extends Response |
           } finally {
             if (!followed) {
               // Before the response: a Supabase lookup may refresh the session and set cookies.
-              await maybeExtractSupabaseActor();
+              await maybeExtractSupabaseActor(await routeCookies((request as Request).headers?.get?.("cookie") ?? null, response));
               await offTheResponse(finish);
             }
           }
@@ -876,7 +879,7 @@ export function capturePagesApi<TArgs extends [PagesApiReq, PagesApiRes, ...unkn
             exception = e instanceof Error ? e : new Error(String(e));
             throw e;
           } finally {
-            await maybeExtractSupabaseActor();
+            await maybeExtractSupabaseActor({ before: readPagesHeader(req, "cookie"), after: cookiesSetBy(pagesSetCookieLines(res)) });
 
             const status = typeof res.statusCode === "number" ? res.statusCode : null;
             const getHeader = res.getHeader as ((name: string) => unknown) | undefined;
@@ -1015,7 +1018,7 @@ export function captureServerAction<TArgs extends unknown[], TResult>(
           // actor): it may refresh the session, and Next only takes cookies
           // while the action runs. The event is sent after the answer.
           const record = async (input: Parameters<typeof emitServerActionEvent>[0]) => {
-            await maybeExtractSupabaseActor();
+            await maybeExtractSupabaseActor(await serverActionCookies());
             await retryActorHookAfterServerAction();
             await offTheResponse(async () => {
               await emitServerActionEvent(input);
@@ -2983,6 +2986,64 @@ async function retryActorHookWithNewCookies(
     }
   } catch (error) {
     logger.debug(`actorFromRequest hook (after the handler) failed: ${describeError(error)}`);
+  }
+}
+
+/**
+ * A route handler's cookies for maybeExtractSupabaseActor: the request's Cookie header, and what it set, from its
+ * response's Set-Cookie and from `cookies()` (next/headers), which Next merges into the response after the handler
+ * returns (a Supabase callback route's `exchangeCodeForSession`).
+ */
+async function routeCookies(before: string | null, response: Response | null): Promise<RequestCookies> {
+  const set = response ? cookiesSetBy(setCookieLines(response.headers)) : [];
+  return { before, after: [...set, ...((supabaseSignInPossible(before) && (await cookieStore())) || [])] };
+}
+
+/**
+ * Only a request that could be a Supabase sign-in reads the `cookies()` store (a dynamic API, and a cost on every
+ * request): Supabase capture on, a Supabase client made in this request, and no Supabase session it came with.
+ */
+function supabaseSignInPossible(before: string | null): boolean {
+  return configuration().actorFromSupabase && (currentActorSource()?.clients?.length ?? 0) > 0 && !hasSupabaseSessionCookie(before);
+}
+
+/** A Pages API response's Set-Cookie lines (getHeader with its response: Node's reads `this`). */
+function pagesSetCookieLines(res: PagesApiRes): string[] {
+  try {
+    const getHeader = res.getHeader as ((name: string) => unknown) | undefined;
+    const raw = typeof getHeader === "function" ? getHeader.call(res, "set-cookie") : null;
+    return Array.isArray(raw) ? raw.map(String) : typeof raw === "string" ? [raw] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The `cookies()` store (next/headers) as [name, value]: the request's cookies plus those set while the handler or
+ * action ran (a cleared one reads ""). null outside a request Next knows.
+ */
+async function cookieStore(): Promise<Array<[string, string]> | null> {
+  try {
+    const mod = await tryLoadNextHeadersModule();
+    if (!mod?.cookies) return null;
+    const store = await Promise.resolve(mod.cookies());
+    return store.getAll().map((c) => [c.name, c.value] as [string, string]);
+  } catch {
+    return null;
+  }
+}
+
+/** A Server Action's cookies: the Cookie header its request came with (next/headers keeps the request's own). */
+async function serverActionCookies(): Promise<RequestCookies | undefined> {
+  try {
+    const mod = await tryLoadNextHeadersModule();
+    if (!mod) return undefined;
+    const before = (await Promise.resolve(mod.headers()))?.get("cookie") ?? null;
+    if (!supabaseSignInPossible(before)) return undefined;
+    const after = await cookieStore();
+    return after ? { before, after } : undefined;
+  } catch {
+    return undefined;
   }
 }
 

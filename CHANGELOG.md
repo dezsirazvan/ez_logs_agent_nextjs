@@ -4,6 +4,21 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.40] — 2026-12-24
+
+### Fixed
+- **A Supabase sign-in is proven.** A `signInWithPassword` in a Server Action, or a callback route's
+  `exchangeCodeForSession`, named the person through the late Supabase lookup, so the actor hook was never asked
+  again and the request carried no `signed_in`: the server could not tell it from someone already signed in. When the
+  request came with no Supabase session cookie (`sb-<ref>-auth-token`, chunks too), set one (its response's
+  Set-Cookie, or `cookies()`), and the Supabase lookup names a signed-in person, the request is sent as
+  `signed_in: true` (route handlers, Pages API routes and Server Actions alike). The session it set is asked about even
+  after an earlier lookup in the request found nobody, and proves the sign-in even when an earlier lookup (a job
+  enqueued in the action) named the person. A refreshed session came with its cookie, an anonymous sign-in names a
+  guest (`is_anonymous`), and an app that names its cookie otherwise never shows one: none counts. Nothing from the
+  cookie is sent. The `cookies()` store is read only when the request could be a Supabase sign-in (Supabase capture on, a
+  Supabase client made in the request, no session cookie it came with), never on every route.
+
 ## [0.4.39] — 2026-12-24
 
 ### Fixed
