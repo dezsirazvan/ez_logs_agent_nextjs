@@ -13,6 +13,7 @@
  */
 
 import { currentScope } from "../correlation.js";
+import { takenFilteredReads } from "../db/filtered-reads.js";
 import { ID_KEY, isSensitiveKey, sanitizeRequestParams, scrubSecretsInText } from "./sanitize.js";
 
 export interface HttpCaptureInput {
@@ -92,7 +93,11 @@ export function buildHttpSourceData(
     if (input.graphql.graphql_field) source.graphql_field = input.graphql.graphql_field;
   } else {
     const params = sanitizeRequestParams(input.rawParams, input.excludedVariableKeys);
-    if (params !== null) source.request_params = params;
+    if (params !== null) {
+      source.request_params = params;
+      const reads = takenFilteredReads();
+      if (reads) source.filtered_reads = reads;
+    }
   }
 
   return compact(source);

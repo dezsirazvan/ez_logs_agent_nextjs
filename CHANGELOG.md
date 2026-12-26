@@ -4,6 +4,18 @@ All notable changes to `ezlogs-nextjs` are documented here.
 Earlier releases (0.1.x) were not tracked in a changelog.
 
 
+## [0.4.42] — 2026-12-26
+
+### Added
+- **A filter that found nothing says so.** On a GET with query parameters, inside a route handler or a Pages API
+  route, each Prisma `findMany` / `findFirst` / `findUnique` whose `where` compares a field named as one of them
+  (`teacherId` is `teacher_id`), with that parameter's own value among what it compared (`?style=Yin` and
+  `where: { style: "Yin" }`), is sent as `filtered_reads`: the model, the parameter names and how many records it
+  found, never a value, at most 5. A later page (`skip` above 0, a `cursor`), a read that threw, an excluded table,
+  `not` / `notIn` / `NOT` send nothing. EZLogs then reads "filtered by style: no yoga classes found" instead of a
+  page that worked. App Router pages are not followed (they render outside the request's scope). Same field as
+  ez_logs_agent 0.2.51.
+
 ## [0.4.41] — 2026-12-24
 
 ### Fixed

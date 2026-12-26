@@ -24,6 +24,7 @@
 
 import { configuration, type ActorContext } from "../configuration.js";
 import { logger } from "../logger.js";
+import { followFilteredReads } from "../db/filtered-reads.js";
 import { build as buildEvent } from "../event-builder.js";
 import { pushEvent } from "../pipeline/buffer.js";
 import { flushScheduler } from "../pipeline/flush-scheduler.js";
@@ -163,6 +164,7 @@ export function captureRoute<TArgs extends unknown[], TResult extends Response |
       return await runWithCorrelation(correlationId, () =>
         runWithDeliverySlot(delivery, () => runWithActorAndAuditScope(async () => {
           await maybeRunActorHook(request as Request);
+          followFilteredReads((request as Request).method, (request as Request).url);
 
           const startMs = Date.now();
           let statusCode: number | null = null;
@@ -868,6 +870,7 @@ export function capturePagesApi<TArgs extends [PagesApiReq, PagesApiRes, ...unkn
       return await runWithCorrelation(correlationId, () =>
         runWithDeliverySlot(delivery, () => runWithActorAndAuditScope(async () => {
           await maybeRunActorHookFromPages(req);
+          followFilteredReads(req.method, req.url);
 
           const startMs = Date.now();
           let exception: Error | null = null;

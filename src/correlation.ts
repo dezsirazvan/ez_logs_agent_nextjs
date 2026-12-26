@@ -23,6 +23,7 @@
 // id → 8-hex derivation we use FNV-1a (non-crypto, but the goal
 // is deterministic grouping, not collision resistance).
 import { createScopedStorage } from "./edge-fallback.js";
+import type { FollowedReads } from "./db/filtered-reads.js";
 // Cycle with actor.ts (it reads `scopeExpired`): both only call each
 // other's functions at run time, never at module load.
 import { runWithActorScope } from "./actor.js";
@@ -81,6 +82,8 @@ interface CorrelationScope {
    * so the server says a call under the run that made it (the same execution, never time).
    */
   jobRun?: string;
+  /** A GET's query parameters and the reads that compared on them (db/filtered-reads.ts). */
+  filteredReads?: FollowedReads | undefined;
   /** The opaque token this scope's statements name their actor by (triggers/actor-tokens.ts). */
   actorToken?: { actorId: string; token: string };
 }

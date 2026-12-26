@@ -23,6 +23,7 @@
 // AGENT_PARITY_NOTES.md.
 
 import { logger } from "../logger.js";
+import { noteFilteredRead } from "./filtered-reads.js";
 import { makeAsyncContextCapture } from "../edge-fallback.js";
 import { current as currentCorrelation } from "../correlation.js";
 import { getCurrentActor } from "../actor.js";
@@ -147,7 +148,9 @@ export function buildPrismaExtension(
       $allModels: {
         async $allOperations(ctx: QueryExtensionContext) {
           if (!CAPTURED_OPERATIONS.has(ctx.operation as PrismaOperation)) {
-            return ctx.query(ctx.args);
+            const found = await ctx.query(ctx.args);
+            noteFilteredRead(ctx.model, tableNameFor(schemaClient, ctx.model), ctx.operation, ctx.args, found);
+            return found;
           }
 
           const result = await runTagged(client, ctx);
